@@ -4,7 +4,7 @@ import type {
   CallNetworkQuality,
   CallQualityPreset,
 } from '../types/shush';
-import { apiUrl, getShushAndroidBridge } from '../config/relayEndpoint';
+import { apiUrl, getShushAndroidBridge, hasHttpRelayAvailable } from '../config/relayEndpoint';
 import {
   clearShushNotifications,
   hapticTick,
@@ -46,21 +46,26 @@ export async function getCallIceServers(forceRefresh = false): Promise<RTCIceSer
       }
     : null;
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2000);
-    const res = await fetch(apiUrl('/api/ice-servers'), { signal: controller.signal });
-    clearTimeout(timer);
-    if (res.ok) {
-      const json = (await res.json()) as { iceServers?: RTCIceServer[] };
-      if (Array.isArray(json.iceServers) && json.iceServers.length > 0) {
-        const merged = envTurnEntry ? [envTurnEntry, ...json.iceServers] : [...json.iceServers];
-        cachedIceServers = { servers: merged, fetchedAt: Date.now() };
-        return merged;
+  if (hasHttpRelayAvailable()) {
+    const iceUrl = apiUrl('/api/ice-servers');
+    if (iceUrl) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2000);
+        const res = await fetch(iceUrl, { signal: controller.signal });
+        clearTimeout(timer);
+        if (res.ok) {
+          const json = (await res.json()) as { iceServers?: RTCIceServer[] };
+          if (Array.isArray(json.iceServers) && json.iceServers.length > 0) {
+            const merged = envTurnEntry ? [envTurnEntry, ...json.iceServers] : [...json.iceServers];
+            cachedIceServers = { servers: merged, fetchedAt: Date.now() };
+            return merged;
+          }
+        }
+      } catch {
+        // Fall back to fast embedded STUN servers
       }
     }
-  } catch {
-    // Fall back to fast embedded STUN servers
   }
 
   const fallback = envTurnEntry
@@ -742,6 +747,7 @@ export class ShushCallEngine {
         isSpeakerOn: () => Boolean(this.session?.isSpeakerOn),
         getQualityPreset: () => this.qualityPreset,
         getWsBufferedAmount: () => transportClient.getWsBufferedAmount(),
+        isWsRelayOpen: () => transportClient.isWsRelayOpen(),
         onSendBinaryFrame: (packet) => transportClient.sendCallMediaBinaryFrame(peerId, packet),
         onSendFrame: (frame) => {
           transportClient.sendCallMediaFrame(

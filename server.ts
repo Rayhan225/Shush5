@@ -3,7 +3,7 @@ import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   getOnlineAnimatedPackDef,
@@ -103,9 +103,74 @@ const blindQuotaUsage = new Map<string, { bytes: number; resetAt: number }>();
 
 const MAX_QUEUE_PER_PEER = 260;
 const MAX_MEDIA_BLOBS = 300;
+const MAX_SERVER_MEDIA_BYTES = Math.max(
+  32 * 1024 * 1024,
+  Number(process.env.MAX_RELAY_MEDIA_BYTES) || 256 * 1024 * 1024
+);
+const MAX_SINGLE_HYBRID_CHUNK_BYTES = 2 * 1024 * 1024;
 const BLIND_RELAY_MONTHLY_QUOTA_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB free blind token allowance
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
+
+function measureHybridPoolBytes(pool: HybridEncryptedChunkPool): number {
+  let bytes = 0;
+  for (const c of pool.chunks.values()) bytes += c.dataB64.length;
+  for (const p of pool.parity.values()) bytes += p.length;
+  return bytes;
+}
+
+function measureChunkedBlobBytes(blob: ChunkedEncryptedBlob): number {
+  let bytes = 0;
+  for (const c of blob.chunks.values()) bytes += c.data.length;
+  return bytes;
+}
+
+function getServerMediaBufferedBytes(): number {
+  let total = 0;
+  for (const b of encryptedMediaBlobs.values()) total += b.ciphertext.length;
+  for (const b of chunkedMediaBlobs.values()) total += measureChunkedBlobBytes(b);
+  for (const p of hybridChunkPools.values()) total += measureHybridPoolBytes(p);
+  return total;
+}
+
+function evictServerMediaForBudget(incomingBytes: number, preserveTransferId?: string): boolean {
+  if (incomingBytes > MAX_SERVER_MEDIA_BYTES) return false;
+  let total = getServerMediaBufferedBytes();
+  while (total + incomingBytes > MAX_SERVER_MEDIA_BYTES) {
+    let evicted = false;
+    for (const key of hybridChunkPools.keys()) {
+      if (key === preserveTransferId) continue;
+      const pool = hybridChunkPools.get(key);
+      if (pool) {
+        total -= measureHybridPoolBytes(pool);
+        hybridChunkPools.delete(key);
+        hybridManifests.delete(key);
+        evicted = true;
+        break;
+      }
+    }
+    if (!evicted && chunkedMediaBlobs.size > 0) {
+      const oldestKey = chunkedMediaBlobs.keys().next().value;
+      if (oldestKey) {
+        const blob = chunkedMediaBlobs.get(oldestKey);
+        if (blob) total -= measureChunkedBlobBytes(blob);
+        chunkedMediaBlobs.delete(oldestKey);
+        evicted = true;
+      }
+    }
+    if (!evicted && encryptedMediaBlobs.size > 0) {
+      const oldestKey = encryptedMediaBlobs.keys().next().value;
+      if (oldestKey) {
+        const blob = encryptedMediaBlobs.get(oldestKey);
+        if (blob) total -= blob.ciphertext.length;
+        encryptedMediaBlobs.delete(oldestKey);
+        evicted = true;
+      }
+    }
+    if (!evicted) break;
+  }
+  return total + incomingBytes <= MAX_SERVER_MEDIA_BYTES;
+}
 
 function sendJson(ws: WebSocket, data: Record<string, unknown>) {
   if (ws.readyState === WebSocket.OPEN) {
@@ -370,7 +435,7 @@ async function fetchLiveTenorCatalog(
   }
 }
 
-async function startServer() {
+export async function createRelayServer(options?: { skipFrontend?: boolean }) {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
 
@@ -385,7 +450,10 @@ async function startServer() {
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Range, x-shush-quota-token');
-    res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, Content-Length, X-Shush-Quota-Remaining');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Accept-Ranges, Content-Range, Content-Length, X-Shush-Quota-Remaining, X-Shush-Chunk-Sha256'
+    );
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -648,6 +716,10 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid encrypted media payload' });
       return;
     }
+    if (!evictServerMediaForBudget(ciphertext.length)) {
+      res.status(413).json({ error: 'Relay media buffer limit exceeded' });
+      return;
+    }
     if (encryptedMediaBlobs.size >= MAX_MEDIA_BLOBS) {
       const oldestKey = encryptedMediaBlobs.keys().next().value;
       if (oldestKey) encryptedMediaBlobs.delete(oldestKey);
@@ -716,6 +788,10 @@ async function startServer() {
       }
     }
 
+    if (!evictServerMediaForBudget(data.length)) {
+      res.status(413).json({ error: 'Relay media buffer limit exceeded' });
+      return;
+    }
     let entry = chunkedMediaBlobs.get(id);
     if (!entry) {
       if (chunkedMediaBlobs.size >= MAX_MEDIA_BLOBS) {
@@ -812,6 +888,13 @@ async function startServer() {
     }
     const now = Date.now();
     const boundedTtl = Math.min(WEEK_MS, Math.max(60_000, Number(ttlMs) || WEEK_MS));
+    if (!hybridManifests.has(cleanId) && hybridManifests.size >= MAX_MEDIA_BLOBS) {
+      const oldestKey = hybridManifests.keys().next().value;
+      if (oldestKey) {
+        hybridManifests.delete(oldestKey);
+        hybridChunkPools.delete(oldestKey);
+      }
+    }
     hybridManifests.set(cleanId, {
       transferId: cleanId,
       ciphertextB64: String(ciphertextB64),
@@ -865,7 +948,7 @@ async function startServer() {
       !dataB64 ||
       !totalChunks ||
       totalChunks < 1 ||
-      totalChunks > 65536 ||
+      totalChunks > 262144 ||
       index >= totalChunks
     ) {
       res.status(400).json({ error: 'Invalid hybrid chunk payload' });
@@ -873,6 +956,10 @@ async function startServer() {
     }
 
     const rawBytes = Buffer.from(dataB64, 'base64');
+    if (rawBytes.byteLength > MAX_SINGLE_HYBRID_CHUNK_BYTES) {
+      res.status(413).json({ error: 'Encrypted chunk exceeds maximum chunk byte ceiling' });
+      return;
+    }
     const quota = recordBlindRelayQuota(req.headers['x-shush-quota-token'], rawBytes.byteLength);
     res.setHeader('X-Shush-Quota-Remaining', String(quota.remaining));
     if (!quota.allowed) {
@@ -886,13 +973,30 @@ async function startServer() {
       return;
     }
 
+    const parityAddBytes =
+      Number.isInteger(parityGroupIndex) &&
+      parityGroupIndex! >= 0 &&
+      typeof parityB64 === 'string' &&
+      parityB64.length > 0 &&
+      parityB64.length <= 2 * 1024 * 1024
+        ? parityB64.length
+        : 0;
+    const incomingPoolDelta = dataB64.length + parityAddBytes;
+    if (!evictServerMediaForBudget(incomingPoolDelta, cleanId)) {
+      res.status(413).json({ error: 'Relay buffer capacity exceeded for single transfer' });
+      return;
+    }
+
+    const now = Date.now();
     let pool = hybridChunkPools.get(cleanId);
     if (!pool) {
       if (hybridChunkPools.size >= MAX_MEDIA_BLOBS) {
         const oldestKey = hybridChunkPools.keys().next().value;
-        if (oldestKey) hybridChunkPools.delete(oldestKey);
+        if (oldestKey) {
+          hybridChunkPools.delete(oldestKey);
+          hybridManifests.delete(oldestKey);
+        }
       }
-      const now = Date.now();
       pool = {
         totalChunks,
         chunks: new Map(),
@@ -901,10 +1005,16 @@ async function startServer() {
         expiresAt: now + WEEK_MS,
       };
       hybridChunkPools.set(cleanId, pool);
+    } else {
+      pool.expiresAt = Math.max(pool.expiresAt, now + WEEK_MS);
     }
 
+    // Refresh insertion order for true LRU eviction
+    hybridChunkPools.delete(cleanId);
+    hybridChunkPools.set(cleanId, pool);
+
     pool.chunks.set(index, { dataB64, sha256: computedSha });
-    if (Number.isInteger(parityGroupIndex) && parityGroupIndex! >= 0 && parityB64) {
+    if (parityAddBytes > 0 && typeof parityB64 === 'string') {
       pool.parity.set(parityGroupIndex!, parityB64);
     }
 
@@ -952,11 +1062,13 @@ async function startServer() {
             return;
           }
           const slice = rawBytes.subarray(start, end + 1);
+          const sliceSha = crypto.createHash('sha256').update(slice).digest('hex');
           res
             .status(206)
             .setHeader('Content-Type', 'application/octet-stream')
             .setHeader('Content-Range', `bytes ${start}-${end}/${rawBytes.byteLength}`)
             .setHeader('Content-Length', String(slice.byteLength))
+            .setHeader('X-Shush-Chunk-Sha256', sliceSha)
             .send(slice);
           return;
         }
@@ -965,6 +1077,7 @@ async function startServer() {
         .status(200)
         .setHeader('Content-Type', 'application/octet-stream')
         .setHeader('Content-Length', String(rawBytes.byteLength))
+        .setHeader('X-Shush-Chunk-Sha256', chunk.sha256)
         .send(rawBytes);
       return;
     }
@@ -1633,50 +1746,65 @@ async function startServer() {
     });
   });
 
-  if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: 'custom',
-    });
-    app.use(vite.middlewares);
-    app.get('*', async (req, res, next) => {
-      if (req.originalUrl.startsWith('/api') || req.originalUrl.startsWith('/ws')) {
-        return next();
-      }
-      try {
-        const rawHtml = fs.readFileSync(path.resolve(__dirname, 'index.html'), 'utf-8');
-        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
-        // HMR is disabled; omit /@vite/client so no orphan vite-hmr WebSocket attempts fail in console
-        const cleanHtml = transformed.replace(
-          /<script\s+type="module"\s+src="\/@vite\/client"><\/script>\s*/g,
-          ''
-        );
-        res.status(200).set({ 'Content-Type': 'text/html' }).end(cleanHtml);
-      } catch (err) {
-        vite.ssrFixStacktrace(err as Error);
-        next(err);
-      }
-    });
-  } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      const indexHtml = path.join(distPath, 'index.html');
-      if (fs.existsSync(indexHtml)) {
-        res.sendFile(indexHtml);
-      } else {
-        res.status(404).send('Build output not found');
-      }
-    });
+  if (!options?.skipFrontend) {
+    if (!isProd) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true, hmr: false, ws: false },
+        appType: 'custom',
+      });
+      app.use(vite.middlewares);
+      app.get('*', async (req, res, next) => {
+        if (req.originalUrl.startsWith('/api') || req.originalUrl.startsWith('/ws')) {
+          return next();
+        }
+        try {
+          const rawHtml = fs.readFileSync(path.resolve(__dirname, 'index.html'), 'utf-8');
+          const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+          // HMR is disabled; omit /@vite/client so no orphan vite-hmr WebSocket attempts fail in console
+          const cleanHtml = transformed.replace(
+            /<script\s+type="module"\s+src="\/@vite\/client"><\/script>\s*/g,
+            ''
+          );
+          res.status(200).set({ 'Content-Type': 'text/html' }).end(cleanHtml);
+        } catch (err) {
+          vite.ssrFixStacktrace(err as Error);
+          next(err);
+        }
+      });
+    } else {
+      const distPath = path.resolve(__dirname, 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        const indexHtml = path.join(distPath, 'index.html');
+        if (fs.existsSync(indexHtml)) {
+          res.sendFile(indexHtml);
+        } else {
+          res.status(404).send('Build output not found');
+        }
+      });
+    }
   }
 
+  return { app, server, wss };
+}
+
+async function startServer() {
+  const { server } = await createRelayServer();
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Shush relay & app listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Shush server:', err);
-  process.exit(1);
-});
+const isMainEntry =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainEntry) {
+  startServer().catch((err) => {
+    console.error('Failed to start Shush server:', err);
+    process.exit(1);
+  });
+}

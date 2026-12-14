@@ -196,7 +196,11 @@ export const StickerMakerModal: React.FC<StickerMakerModalProps> = ({ onSaveStic
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (mode === 'photo' && !hasPhoto) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore stale / multi-touch pointer capture error
+    }
     drawingRef.current = true;
     const pt = getCanvasPt(e);
     lastPtRef.current = pt;

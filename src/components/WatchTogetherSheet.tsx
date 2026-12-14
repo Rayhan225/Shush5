@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { FolderOpen, Headphones, Pause, Play, Radio, Video, X } from 'lucide-react';
 import type { WatchTogetherEvent } from '../types/shush';
 import { hapticTick } from '../transport/transportClient';
+import { classifyFileKind } from '../storage/mediaStore';
+import { useBackHandler } from '../utils/backNavigation';
 
 interface WatchTogetherSheetProps {
   contactName: string;
@@ -108,6 +110,11 @@ export const WatchTogetherSheet: React.FC<WatchTogetherSheetProps> = ({
     });
   };
 
+  useBackHandler(true, 82, () => {
+    emitAction('close');
+    onClose();
+  });
+
   const handleFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -115,7 +122,7 @@ export const WatchTogetherSheet: React.FC<WatchTogetherSheetProps> = ({
     const nextUrl = URL.createObjectURL(file);
     setMediaUrl(nextUrl);
     setMediaName(file.name);
-    setMediaKind(file.type.startsWith('audio/') ? 'audio' : 'video');
+    setMediaKind(classifyFileKind(file.name, file.type) === 'audio' ? 'audio' : 'video');
     setMediaFingerprint(`${file.name}:${file.size}`);
     setIsPlaying(false);
     setCurrentTime(0);

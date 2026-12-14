@@ -29,6 +29,7 @@ import { Avatar } from './Avatar';
 import { CHAT_WALLPAPERS, formatDisappearingLabel } from '../utils/richText';
 import { hapticTick } from '../transport/transportClient';
 import { useBackHandler } from '../utils/backNavigation';
+import { openExternalUrlSafely } from '../config/relayEndpoint';
 
 /* ---------- 1. Message Info Sheet ---------- */
 export const MessageInfoSheet: React.FC<{
@@ -662,15 +663,17 @@ export const LinkActionSheet: React.FC<{
             <Copy className="w-4 h-4" />
             Copy Link
           </button>
-          <a
-            href={safeHref}
-            rel="noopener noreferrer"
-            onClick={onClose}
+          <button
+            type="button"
+            onClick={() => {
+              openExternalUrlSafely(safeHref);
+              onClose();
+            }}
             className="h-12 rounded-2xl shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold text-[13.5px] flex items-center justify-center gap-2 active:scale-95"
           >
             <ExternalLink className="w-4 h-4" />
             Open Link
-          </a>
+          </button>
         </div>
       </div>
     </div>

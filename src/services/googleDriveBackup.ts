@@ -161,11 +161,20 @@ function requestNativeAndroidDeviceGoogleAuth(
   });
 }
 
+function isDeviceOnline(): boolean {
+  const nativeOnline = getShushAndroidBridge()?.isOnline?.();
+  if (typeof nativeOnline === 'boolean') return nativeOnline;
+  if (typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean') {
+    return navigator.onLine;
+  }
+  return true;
+}
+
 export async function signInWithGoogleDrive(options?: {
   switchAccount?: boolean;
   loginHint?: string;
 }): Promise<{ email: string; accessToken: string }> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  if (!isDeviceOnline()) {
     throw new Error('Connect to the internet to sign in to Google Drive.');
   }
   isSigningIn = true;
@@ -264,7 +273,7 @@ export async function signOutGoogleDrive(): Promise<void> {
 }
 
 async function requireToken(overrideToken?: string): Promise<string> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  if (!isDeviceOnline()) {
     throw new Error('Google Drive backup is available when online.');
   }
   const token = overrideToken || cachedAccessToken;

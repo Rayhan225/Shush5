@@ -71,6 +71,7 @@ public class ShushKeepAliveService extends Service {
     private static final Set<String> activeTransferIds = Collections.synchronizedSet(new HashSet<>());
 
     private static final String MQTT_HOST = "broker.emqx.io";
+    private static final String BACKUP_MQTT_HOST = "broker.hivemq.com";
     private static final int MQTT_PORT = 8883;
 
     public static volatile boolean isAppForeground = false;
@@ -129,18 +130,20 @@ public class ShushKeepAliveService extends Service {
         super.onTaskRemoved(rootIntent);
         String rid = loadRendezvousId();
         if (rid != null && !rid.isEmpty()) {
-            Intent restartIntent = new Intent(getApplicationContext(), ShushKeepAliveService.class);
-            restartIntent.setAction(ACTION_START);
-            restartIntent.putExtra(EXTRA_RENDEZVOUS_ID, rid);
-            PendingIntent pi = PendingIntent.getService(
-                    getApplicationContext(),
-                    41002,
-                    restartIntent,
-                    PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE
-            );
-            AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
-            if (am != null) {
-                am.set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + 800, pi);
+            try {
+                Intent restartIntent = new Intent(getApplicationContext(), ShushKeepAliveService.class);
+                restartIntent.setAction(ACTION_START);
+                restartIntent.putExtra(EXTRA_RENDEZVOUS_ID, rid);
+                int flags = PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE;
+                PendingIntent pi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        ? PendingIntent.getForegroundService(getApplicationContext(), 41002, restartIntent, flags)
+                        : PendingIntent.getService(getApplicationContext(), 41002, restartIntent, flags);
+                AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                if (am != null) {
+                    am.set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + 800, pi);
+                }
+            } catch (Exception ignored) {
+                // Ignore if background FGS alarm restart is disallowed by OEM or Android 15 policy
             }
         }
     }
@@ -179,14 +182,18 @@ public class ShushKeepAliveService extends Service {
                 .setContentIntent(pi)
                 .build();
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                    NOTIF_ID_FOREGROUND,
-                    notif,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            );
-        } else {
-            startForeground(NOTIF_ID_FOREGROUND, notif);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                        NOTIF_ID_FOREGROUND,
+                        notif,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                );
+            } else {
+                startForeground(NOTIF_ID_FOREGROUND, notif);
+            }
+        } catch (Exception e) {
+            stopSelf();
         }
     }
 
@@ -259,16 +266,19 @@ public class ShushKeepAliveService extends Service {
 
     private void runMqttLoop() {
         long backoffMs = 1000L;
+        int consecutiveFailures = 0;
+        boolean useBackupHost = false;
         while (running.get()) {
             String rid = activeRendezvousId;
             if (rid == null || rid.isEmpty()) break;
 
+            String host = useBackupHost ? BACKUP_MQTT_HOST : MQTT_HOST;
             SSLSocket socket = null;
             Thread pingThread = null;
             try {
                 SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
                 socket = (SSLSocket) factory.createSocket();
-                socket.connect(new InetSocketAddress(MQTT_HOST, MQTT_PORT), 8000);
+                socket.connect(new InetSocketAddress(host, MQTT_PORT), 8000);
                 socket.setSoTimeout(75000);
                 socket.startHandshake();
                 activeSocket = socket;
@@ -289,6 +299,7 @@ public class ShushKeepAliveService extends Service {
                 }
 
                 backoffMs = 1000L;
+                consecutiveFailures = 0;
 
                 String inboxTopic = "shush/v2/in/" + rid;
                 String queueTopic = "shush/v2/q/" + rid + "/+";
@@ -331,7 +342,11 @@ public class ShushKeepAliveService extends Service {
                     }
                 }
             } catch (Exception ignored) {
-                // Reconnect cleanly with backoff
+                consecutiveFailures++;
+                if (consecutiveFailures >= 2) {
+                    useBackupHost = !useBackupHost;
+                    consecutiveFailures = 0;
+                }
             } finally {
                 if (pingThread != null) pingThread.interrupt();
                 if (socket != null) {
@@ -461,7 +476,7 @@ public class ShushKeepAliveService extends Service {
                 seenPacketIds.clear();
             }
 
-            String senderRidForActions = obj.optString("senderRendezvousId", "");
+            String senderRidForActions = obj.optString("senderRendezvousId", obj.optString("fromRendezvousId", ""));
             if (!isCall && shouldSuppressForPrefs(senderRidForActions)) {
                 return;
             }

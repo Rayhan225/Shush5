@@ -11,6 +11,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import { classifyFileKind } from '../storage/mediaStore';
 import { hapticTick } from '../transport/transportClient';
 import { useBackHandler } from '../utils/backNavigation';
 
@@ -52,7 +53,7 @@ export const MediaComposerModal: React.FC<MediaComposerModalProps> = ({
       id: `mc-${Date.now()}-${idx}`,
       file,
       previewUrl: URL.createObjectURL(file),
-      isImage: file.type.startsWith('image/'),
+      isImage: classifyFileKind(file.name, file.type) === 'image',
       caption: '',
     }))
   );
@@ -228,7 +229,11 @@ export const MediaComposerModal: React.FC<MediaComposerModalProps> = ({
 
   const handleEditPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (toolMode === 'none') return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore stale / multi-touch pointer capture error
+    }
     drawingRef.current = true;
     const stroke: MarkupStroke = {
       tool: toolMode,
@@ -298,7 +303,7 @@ export const MediaComposerModal: React.FC<MediaComposerModalProps> = ({
       id: `mc-${Date.now()}-${idx}`,
       file,
       previewUrl: URL.createObjectURL(file),
-      isImage: file.type.startsWith('image/'),
+      isImage: classifyFileKind(file.name, file.type) === 'image',
       caption: '',
     }));
     setItems((prev) => {
@@ -543,7 +548,7 @@ export const MediaComposerModal: React.FC<MediaComposerModalProps> = ({
             <button
               type="button"
               onClick={() => addMoreInputRef.current?.click()}
-              aria-label="Add more photos"
+              aria-label="Add more photos or videos"
               className="w-12 h-12 rounded-xl border border-dashed border-white/30 bg-white/5 text-white/80 flex items-center justify-center shrink-0 active:scale-95"
             >
               <Plus className="w-5 h-5" />
@@ -551,7 +556,7 @@ export const MediaComposerModal: React.FC<MediaComposerModalProps> = ({
             <input
               ref={addMoreInputRef}
               type="file"
-              accept="image/*"
+              accept="image/*,video/*"
               multiple
               onChange={handleAddMoreFiles}
               className="hidden"

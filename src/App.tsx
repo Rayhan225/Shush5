@@ -82,10 +82,12 @@ import {
   deleteLocalMediaRecords,
   getLocalMediaBlob,
   getLocalMediaRecord,
+  inferMimeTypeFromName,
   pruneOrphanedMediaRecords,
   putLocalMediaBlob,
   putLocalMediaRecord,
-  triggerDeviceDownload,
+  readFileAsDataUrl,
+  saveBlobToDevice,
 } from './storage/mediaStore';
 import {
   claimUniqueIdentity,
@@ -115,6 +117,7 @@ import {
   buildVirtualDirectoryBundle,
   buildZeroInstallShareUrl,
   computeBlobMerkleTree,
+  encryptBinaryParityPacket,
   encryptManifestForShareLink,
   publishEncryptedHybridManifest,
   uploadHybridEncryptedChunk,
@@ -122,8 +125,10 @@ import {
 import { BINARY_PARITY_GROUP_SIZE, encodeBinaryParityGroup } from './transport/swarmParity';
 import { callEngine } from './transport/callEngine';
 import {
+  copyTextSafely,
   getPublicShareOrigin,
   getShushAndroidBridge,
+  hasHttpRelayAvailable,
 } from './config/relayEndpoint';
 import { initBackNavigationBridge, useBackHandler } from './utils/backNavigation';
 import { getDefaultPreferredLanguage } from './utils/translator';
@@ -174,6 +179,7 @@ function collectMediaIds(messages: ChatMessage[] = []): string[] {
   for (const m of messages) {
     if (m.voiceNote?.mediaLocalId) ids.push(m.voiceNote.mediaLocalId);
     if (m.attachment?.localMediaId) ids.push(m.attachment.localMediaId);
+    if (m.videoNote?.localMediaId) ids.push(m.videoNote.localMediaId);
   }
   return ids;
 }
@@ -554,45 +560,54 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [Boolean(vaultData), isLocked]);
 
-  // Detect shared ?invite=name#CODE link, ?call=name#CODE&mode=voice|video link, OR Web/Android Share Target
+  // Detect shared ?invite=name#CODE link, ?call=name#CODE&mode=voice|video link, OR Web/Android Share Target & shush:// deep links
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const inv = params.get('invite');
-    const callHandle = params.get('call');
-    const callModeParam = params.get('mode') === 'video' ? 'video' : 'voice';
-    const fshareId = params.get('fshare');
-    const fshareKey = window.location.hash ? window.location.hash.replace(/^#/, '').trim() : '';
-    const shareParts = [
-      params.get('share_title'),
-      params.get('share_text'),
-      params.get('share_url'),
-    ]
-      .map((s) => (s || '').trim())
-      .filter(Boolean);
+    const applyIncomingQueryParams = (searchStr: string, hashStr = '') => {
+      if (!searchStr || !searchStr.trim()) return false;
+      const params = new URLSearchParams(searchStr.startsWith('?') ? searchStr.slice(1) : searchStr);
+      const inv = params.get('invite');
+      const callHandle = params.get('call');
+      const callModeParam = params.get('mode') === 'video' ? 'video' : 'voice';
+      const fshareId = params.get('fshare');
+      const fshareKey = hashStr ? hashStr.replace(/^#/, '').trim() : '';
+      const shareParts = [
+        params.get('share_title'),
+        params.get('share_text'),
+        params.get('share_url'),
+      ]
+        .map((s) => (s || '').trim())
+        .filter(Boolean);
 
-    let cleaned = false;
-    if (fshareId && fshareKey) {
-      setPendingFileShareLink({ transferId: fshareId, secretKey: fshareKey });
-      cleaned = true;
-    }
-    if (inv && parseHandle(inv)) {
-      setPendingInviteFromUrl(inv);
-      cleaned = true;
-    }
-    if (callHandle && parseHandle(callHandle)) {
-      setPendingCallFromUrl({ handle: callHandle, mode: callModeParam });
-      cleaned = true;
-    }
-    if (shareParts.length > 0) {
-      setPendingExternalShare(shareParts.join('\n'));
-      cleaned = true;
-    }
-    if (cleaned) {
+      let matched = false;
+      if (fshareId && fshareKey) {
+        setPendingFileShareLink({ transferId: fshareId, secretKey: fshareKey });
+        matched = true;
+      }
+      if (inv && parseHandle(inv)) {
+        setPendingInviteFromUrl(inv);
+        matched = true;
+      }
+      if (callHandle && parseHandle(callHandle)) {
+        setPendingCallFromUrl({ handle: callHandle, mode: callModeParam });
+        matched = true;
+      }
+      if (shareParts.length > 0) {
+        setPendingExternalShare(shareParts.join('\n'));
+        matched = true;
+      }
+      return matched;
+    };
+
+    if (applyIncomingQueryParams(window.location.search, window.location.hash)) {
       window.history.replaceState({}, '', window.location.pathname);
     }
 
-    // Consume any native Android ACTION_SEND share intent (text OR media/file URI) on launch & listen for live shares
+    // Consume any native Android ACTION_SEND share intent (text OR media/file URI) or ACTION_VIEW shush:// deep link
     const bridge = getShushAndroidBridge();
+    const initialDeepLinkQuery = bridge?.consumePendingDeepLink?.();
+    if (initialDeepLinkQuery && initialDeepLinkQuery.trim()) {
+      applyIncomingQueryParams(initialDeepLinkQuery.trim());
+    }
     const initialNativeShare = bridge?.consumePendingShare?.();
     if (initialNativeShare && initialNativeShare.trim()) {
       setPendingExternalShare(initialNativeShare.trim());
@@ -644,11 +659,19 @@ export default function App() {
         });
       }
     };
+    const onNativeDeepLink = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ query?: string }>).detail;
+      if (detail?.query?.trim()) {
+        applyIncomingQueryParams(detail.query.trim());
+      }
+    };
     window.addEventListener('shush:external-share', onNativeShare);
     window.addEventListener('shush:external-share-media', onNativeMediaShare);
+    window.addEventListener('shush:deep-link', onNativeDeepLink);
     return () => {
       window.removeEventListener('shush:external-share', onNativeShare);
       window.removeEventListener('shush:external-share-media', onNativeMediaShare);
+      window.removeEventListener('shush:deep-link', onNativeDeepLink);
     };
   }, []);
 
@@ -661,12 +684,12 @@ export default function App() {
   const handleSecureCopy = useCallback(
     (text: string, label: string) => {
       if (!text) return;
-      navigator.clipboard?.writeText(text).catch(() => undefined);
+      void copyTextSafely(text);
       hapticTick(8);
       notify(`${label} copied`);
       if (clipboardTimerRef.current) clearTimeout(clipboardTimerRef.current);
       clipboardTimerRef.current = setTimeout(() => {
-        navigator.clipboard?.writeText('').catch(() => undefined);
+        void copyTextSafely('');
       }, 30000);
     },
     [notify]
@@ -1254,7 +1277,11 @@ export default function App() {
         totalChunks: extraWire?.totalChunks ?? msg.attachment?.totalChunks,
         sha256: extraWire?.sha256 ?? msg.attachment?.sha256,
         merkleRoot: extraWire?.merkleRoot ?? msg.attachment?.merkleRoot,
-        chunkHashes: extraWire?.chunkHashes,
+        // Keep wire envelope strictly under DTN 32 KB cap; larger files verify end-to-end via merkleRoot + GCM tags
+        chunkHashes:
+          extraWire?.chunkHashes && extraWire.chunkHashes.length <= 256
+            ? extraWire.chunkHashes
+            : undefined,
         parityEnabled: extraWire?.parityEnabled ?? msg.attachment?.parityEnabled,
         vfsEntries: extraWire?.vfsEntries ?? msg.attachment?.vfsEntries,
         sourceEndpoints: extraWire?.sourceEndpoints ?? msg.attachment?.sourceEndpoints,
@@ -1388,22 +1415,180 @@ export default function App() {
   const flushQueuedOutbox = useCallback(async () => {
     const currentVault = vaultDataRef.current;
     if (!currentVault) return;
+    p2pFileEngine.onTransportConnected();
     for (const contact of currentVault.contacts) {
       const queued = (currentVault.messages[contact.id] || []).filter(
         (m) => m.sender === 'me' && m.status === 'queued'
       );
       for (const msg of queued) {
+        let updatedMsg = msg;
         let voiceAudioDataUrl: string | undefined;
-        if (msg.type === 'voice' && msg.voiceNote?.mediaLocalId && !msg.voiceNote.blobId) {
-          const rec = await getLocalMediaRecord(msg.voiceNote.mediaLocalId);
-          if (rec && rec.startsWith('data:') && rec.length <= 420_000) {
-            voiceAudioDataUrl = rec;
+        let videoNoteWire: ChatMessage['videoNote'] | undefined;
+
+        if (msg.type === 'voice' && msg.voiceNote?.mediaLocalId) {
+          if (!msg.voiceNote.blobId) {
+            const rec = await getLocalMediaRecord(msg.voiceNote.mediaLocalId);
+            if (rec && rec.startsWith('data:') && rec.length <= 420_000) {
+              voiceAudioDataUrl = rec;
+            }
+          } else if (!msg.voiceNote.blobUploaded) {
+            const rec = await getLocalMediaRecord(msg.voiceNote.mediaLocalId);
+            if (rec && rec.startsWith('data:')) {
+              const enc = await encryptMediaBlob(rec);
+              const uploadRes = await transportClient.uploadEncryptedBlob(
+                msg.voiceNote.blobId,
+                enc.ciphertextB64,
+                enc.ivB64,
+                'audio/webm'
+              );
+              if (uploadRes.ok) {
+                updatedMsg = {
+                  ...msg,
+                  voiceNote: {
+                    ...msg.voiceNote,
+                    keyB64: enc.keyB64,
+                    chunkCount: uploadRes.chunkCount,
+                    blobUploaded: true,
+                  },
+                };
+                mutateVault((prev) => ({
+                  ...prev,
+                  messages: {
+                    ...prev.messages,
+                    [contact.id]: (prev.messages[contact.id] || []).map((m) =>
+                      m.id === msg.id && m.voiceNote
+                        ? {
+                            ...m,
+                            voiceNote: {
+                              ...m.voiceNote,
+                              keyB64: enc.keyB64,
+                              chunkCount: uploadRes.chunkCount,
+                              blobUploaded: true,
+                            },
+                          }
+                        : m
+                    ),
+                  },
+                }));
+              }
+            }
+          }
+        } else if (
+          msg.type === 'image' &&
+          msg.attachment?.hdBlobId &&
+          !msg.attachment.hdBlobUploaded &&
+          msg.attachment.localMediaId
+        ) {
+          const hdRec = await getLocalMediaRecord(msg.attachment.localMediaId);
+          if (hdRec && hdRec.startsWith('data:')) {
+            const encHd = await encryptMediaBlob(hdRec);
+            const uploadRes = await transportClient.uploadEncryptedBlob(
+              msg.attachment.hdBlobId,
+              encHd.ciphertextB64,
+              encHd.ivB64,
+              'image/jpeg'
+            );
+            if (uploadRes.ok) {
+              updatedMsg = {
+                ...msg,
+                attachment: {
+                  ...msg.attachment,
+                  hdKeyB64: encHd.keyB64,
+                  hdChunkCount: uploadRes.chunkCount,
+                  hdBlobUploaded: true,
+                },
+              };
+              mutateVault((prev) => ({
+                ...prev,
+                messages: {
+                  ...prev.messages,
+                  [contact.id]: (prev.messages[contact.id] || []).map((m) =>
+                    m.id === msg.id && m.attachment
+                      ? {
+                          ...m,
+                          attachment: {
+                            ...m.attachment,
+                            hdKeyB64: encHd.keyB64,
+                            hdChunkCount: uploadRes.chunkCount,
+                            hdBlobUploaded: true,
+                          },
+                        }
+                      : m
+                  ),
+                },
+              }));
+            }
+          }
+        } else if (msg.type === 'video-note' && msg.videoNote?.localMediaId) {
+          if (msg.videoNote.blobId && !msg.videoNote.blobUploaded) {
+            const vnBlob = await getLocalMediaBlob(msg.videoNote.localMediaId);
+            if (vnBlob) {
+              const dataUrl = await readFileAsDataUrl(vnBlob);
+              const encVn = await encryptMediaBlob(dataUrl);
+              const uploadRes = await transportClient.uploadEncryptedBlob(
+                msg.videoNote.blobId,
+                encVn.ciphertextB64,
+                encVn.ivB64,
+                msg.videoNote.mimeType || 'video/webm'
+              );
+              if (uploadRes.ok) {
+                updatedMsg = {
+                  ...msg,
+                  videoNote: {
+                    ...msg.videoNote,
+                    keyB64: encVn.keyB64,
+                    chunkCount: uploadRes.chunkCount,
+                    blobUploaded: true,
+                  },
+                };
+                videoNoteWire = {
+                  durationSec: msg.videoNote.durationSec,
+                  mimeType: msg.videoNote.mimeType,
+                  posterDataUrl: msg.videoNote.posterDataUrl,
+                  blobId: msg.videoNote.blobId,
+                  keyB64: encVn.keyB64,
+                  chunkCount: uploadRes.chunkCount,
+                };
+                mutateVault((prev) => ({
+                  ...prev,
+                  messages: {
+                    ...prev.messages,
+                    [contact.id]: (prev.messages[contact.id] || []).map((m) =>
+                      m.id === msg.id && m.videoNote
+                        ? {
+                            ...m,
+                            videoNote: {
+                              ...m.videoNote,
+                              keyB64: encVn.keyB64,
+                              chunkCount: uploadRes.chunkCount,
+                              blobUploaded: true,
+                            },
+                          }
+                        : m
+                    ),
+                  },
+                }));
+              }
+            }
+          } else if (!msg.videoNote.blobId && !msg.videoNote.videoDataUrl) {
+            const vnBlob = await getLocalMediaBlob(msg.videoNote.localMediaId);
+            if (vnBlob) {
+              const dataUrl = await readFileAsDataUrl(vnBlob);
+              videoNoteWire = { ...msg.videoNote, videoDataUrl: dataUrl };
+            }
           }
         }
-        await transmitMessage(contact, msg, { voiceAudioDataUrl });
+
+        await transmitMessage(contact, updatedMsg, {
+          voiceAudioDataUrl,
+          videoNote: videoNoteWire,
+          hdBlobId: videoNoteWire?.blobId ?? updatedMsg.attachment?.hdBlobId ?? updatedMsg.voiceNote?.blobId,
+          hdKeyB64: videoNoteWire?.keyB64 ?? updatedMsg.attachment?.hdKeyB64 ?? updatedMsg.voiceNote?.keyB64,
+          hdChunkCount: videoNoteWire?.chunkCount ?? updatedMsg.attachment?.hdChunkCount ?? updatedMsg.voiceNote?.chunkCount,
+        });
       }
     }
-  }, [transmitMessage]);
+  }, [mutateVault, transmitMessage]);
 
   const handleEndCall = useCallback(() => {
     callEngine.endCall();
@@ -1543,6 +1728,23 @@ export default function App() {
     });
   }, [mutateVault, notify, powerNet.effectiveBandwidthSaver]);
 
+  const handleMarkAttachmentSaved = useCallback(
+    (contactId: string, messageId: string) => {
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: (prev.messages[contactId] || []).map((m) =>
+            m.id === messageId && m.attachment
+              ? { ...m, attachment: { ...m.attachment, savedToDevice: true } }
+              : m
+          ),
+        },
+      }));
+    },
+    [mutateVault]
+  );
+
   // Upgrade a photo from Light -> Resumable Chunked HD, replacing Light in place
   const handleUpgradePhotoToHd = useCallback(
     async (contactId: string, messageId: string, saveToDevice: boolean) => {
@@ -1553,9 +1755,9 @@ export default function App() {
       if (!msg || !att) return;
 
       if (att.localMediaId) {
-        const local = await getLocalMediaRecord(att.localMediaId);
-        if (local) {
-          if (saveToDevice) triggerDeviceDownload(local, att.fileName);
+        const localBlob = await getLocalMediaBlob(att.localMediaId);
+        if (localBlob) {
+          const savedOk = saveToDevice ? await saveBlobToDevice(localBlob, att.fileName) : false;
           mutateVault((prev) => ({
             ...prev,
             messages: {
@@ -1570,14 +1772,20 @@ export default function App() {
                         hdProgress: undefined,
                         lightDataUrl: undefined,
                         microPreviewDataUrl: undefined,
-                        savedToDevice: saveToDevice || m.attachment.savedToDevice,
+                        savedToDevice: savedOk || m.attachment.savedToDevice,
                       },
                     }
                   : m
               ),
             },
           }));
-          notify(saveToDevice ? 'HD photo saved to device.' : 'HD photo loaded in Shush.');
+          notify(
+            saveToDevice
+              ? savedOk
+                ? 'HD photo saved to device.'
+                : 'Save canceled.'
+              : 'HD photo loaded in Shush.'
+          );
           return;
         }
       }
@@ -1617,9 +1825,9 @@ export default function App() {
         const hdDataUrl = await decryptMediaBlob(att.hdKeyB64, encrypted.iv, encrypted.ciphertext);
         const localMediaId = `hd_${msg.id}`;
         await putLocalMediaRecord(localMediaId, hdDataUrl);
-        if (saveToDevice) {
-          triggerDeviceDownload(hdDataUrl, att.fileName);
-        }
+        const savedOk = saveToDevice
+          ? await saveBlobToDevice(dataUrlToBlob(hdDataUrl), att.fileName)
+          : false;
 
         mutateVault((prev) => ({
           ...prev,
@@ -1636,14 +1844,20 @@ export default function App() {
                       hdProgress: undefined,
                       lightDataUrl: undefined,
                       microPreviewDataUrl: undefined,
-                      savedToDevice: saveToDevice || m.attachment.savedToDevice,
+                      savedToDevice: savedOk || m.attachment.savedToDevice,
                     },
                   }
                 : m
             ),
           },
         }));
-        notify(saveToDevice ? 'HD photo saved to your phone.' : 'HD photo kept in Shush.');
+        notify(
+          saveToDevice
+            ? savedOk
+              ? 'HD photo saved to your phone.'
+              : 'HD photo ready in Shush (device save canceled).'
+            : 'HD photo kept in Shush.'
+        );
       } catch {
         notify('Could not open HD photo.');
       }
@@ -1651,7 +1865,7 @@ export default function App() {
     [mutateVault, notify]
   );
 
-  // Download file attachment (resumable chunks + app-only vs device storage)
+  // Download file attachment (resumable chunks + hybrid relay/P2P re-fetch + app-only vs device storage)
   const handleDownloadFileAttachment = useCallback(
     async (contactId: string, messageId: string, saveToDevice: boolean) => {
       const currentVault = vaultDataRef.current;
@@ -1660,11 +1874,54 @@ export default function App() {
       const att = msg?.attachment;
       if (!msg || !att) return;
 
-      let dataUrl: string | null = null;
+      let fileBlob: Blob | null = null;
       if (att.localMediaId) {
-        dataUrl = await getLocalMediaRecord(att.localMediaId);
+        fileBlob = await getLocalMediaBlob(att.localMediaId);
       }
-      if (!dataUrl && att.hdBlobId && att.hdKeyB64) {
+      if (!fileBlob && (att.transferMode === 'hybrid' || att.transferMode === 'p2p') && att.transferId && att.hdKeyB64) {
+        const contact = resolveContactById(currentVault, contactId);
+        if (!contact) return;
+        mutateVault((prev) => ({
+          ...prev,
+          messages: {
+            ...prev.messages,
+            [contactId]: (prev.messages[contactId] || []).map((m) =>
+              m.id === messageId && m.attachment
+                ? {
+                    ...m,
+                    attachment: {
+                      ...m.attachment,
+                      transferState: 'connecting',
+                      transferProgress: 0,
+                      receivedChunks: 0,
+                      savedToDevice: saveToDevice || m.attachment.savedToDevice,
+                    },
+                  }
+                : m
+            ),
+          },
+        }));
+        await p2pFileEngine.registerInboundJob({
+          transferId: att.transferId,
+          contactId,
+          peerRendezvousId: contact.rendezvousId,
+          messageId: msg.id,
+          fileName: att.fileName,
+          mimeType: inferMimeTypeFromName(att.fileName, att.mimeType),
+          fileSizeBytes: att.fileSizeBytes,
+          totalChunks: att.totalChunks || Math.max(1, Math.ceil(Math.max(1, att.fileSizeBytes) / P2P_CHUNK_BYTES)),
+          keyB64: att.hdKeyB64,
+          initialState: 'connecting',
+          merkleRoot: att.merkleRoot,
+          parityEnabled: att.parityEnabled,
+          endpoints: att.sourceEndpoints,
+        });
+        p2pFileEngine.resumeTransfer(att.transferId);
+        notify(`Fetching ${att.fileName}...`);
+        return;
+      }
+
+      if (!fileBlob && att.hdBlobId && att.hdKeyB64) {
         const enc = await transportClient.downloadEncryptedBlob(
           att.hdBlobId,
           att.hdChunkCount,
@@ -1686,9 +1943,10 @@ export default function App() {
           }
         );
         if (enc) {
-          dataUrl = await decryptMediaBlob(att.hdKeyB64, enc.iv, enc.ciphertext);
+          const dataUrl = await decryptMediaBlob(att.hdKeyB64, enc.iv, enc.ciphertext);
+          fileBlob = dataUrlToBlob(dataUrl);
           const localId = `file_${msg.id}`;
-          await putLocalMediaRecord(localId, dataUrl);
+          await putLocalMediaBlob(localId, fileBlob);
           mutateVault((prev) => ({
             ...prev,
             messages: {
@@ -1701,7 +1959,7 @@ export default function App() {
                         ...m.attachment,
                         localMediaId: localId,
                         hdProgress: undefined,
-                        savedToDevice: saveToDevice || m.attachment.savedToDevice,
+                        hdDownloaded: true,
                       },
                     }
                   : m
@@ -1711,18 +1969,23 @@ export default function App() {
         }
       }
 
-      if (!dataUrl) {
+      if (!fileBlob) {
         notify('Paused — tap again to resume download.');
         return;
       }
       if (saveToDevice) {
-        triggerDeviceDownload(dataUrl, att.fileName);
-        notify(`Saved ${att.fileName} to your device.`);
+        const ok = await saveBlobToDevice(fileBlob, att.fileName);
+        if (ok) {
+          handleMarkAttachmentSaved(contactId, messageId);
+          notify(`Saved ${att.fileName} to your device.`);
+        } else {
+          notify('Save canceled or blocked.');
+        }
       } else {
         notify(`${att.fileName} ready in Shush.`);
       }
     },
-    [mutateVault, notify]
+    [handleMarkAttachmentSaved, mutateVault, notify, resolveContactById]
   );
 
   const handleRetryVoiceDownload = useCallback(
@@ -1808,23 +2071,6 @@ export default function App() {
     [mutateVault, notify]
   );
 
-  const handleMarkAttachmentSaved = useCallback(
-    (contactId: string, messageId: string) => {
-      mutateVault((prev) => ({
-        ...prev,
-        messages: {
-          ...prev.messages,
-          [contactId]: (prev.messages[contactId] || []).map((m) =>
-            m.id === messageId && m.attachment
-              ? { ...m, attachment: { ...m.attachment, savedToDevice: true } }
-              : m
-          ),
-        },
-      }));
-    },
-    [mutateVault]
-  );
-
   const handleRemoveLocalAttachmentCopy = useCallback(
     async (contactId: string, messageId: string) => {
       const current = vaultDataRef.current;
@@ -1873,6 +2119,7 @@ export default function App() {
         const contactIds = current.contacts.map((c) => c.rendezvousId);
         transportClient.setKnownContacts(contactIds);
         transportClient.checkPresence(contactIds);
+        p2pFileEngine.onTransportConnected();
         void flushQueuedOutbox();
         void syncMomentsToContacts(current, current.contacts);
         callEngine.onNetworkOrTransportRecovered();
@@ -1906,6 +2153,8 @@ export default function App() {
           }
           setIsOnline(true);
           setConnectionState('connected');
+          p2pFileEngine.onTransportConnected();
+          void flushQueuedOutbox();
         } else if (nextState === 'offline') {
           if (connectingDebounceRef.current) {
             clearTimeout(connectingDebounceRef.current);
@@ -2624,9 +2873,27 @@ export default function App() {
           }
         }
         let videoNoteLocalId: string | undefined;
-        if (decrypted.type === 'video-note' && decrypted.videoNote?.videoDataUrl) {
-          videoNoteLocalId = `vnote_${decrypted.messageId || env.messageId}`;
-          await putLocalMediaRecord(videoNoteLocalId, decrypted.videoNote.videoDataUrl);
+        if (decrypted.type === 'video-note' && decrypted.videoNote) {
+          if (decrypted.videoNote.videoDataUrl) {
+            videoNoteLocalId = `vnote_${decrypted.messageId || env.messageId}`;
+            await putLocalMediaBlob(videoNoteLocalId, dataUrlToBlob(decrypted.videoNote.videoDataUrl));
+          } else {
+            const vnBlobId = decrypted.hdBlobId || decrypted.videoNote.blobId;
+            const vnKey = decrypted.hdKeyB64 || decrypted.videoNote.keyB64;
+            const vnChunks = decrypted.hdChunkCount ?? decrypted.videoNote.chunkCount;
+            if (vnBlobId && vnKey) {
+              const encVn = await transportClient.downloadEncryptedBlob(vnBlobId, vnChunks);
+              if (encVn) {
+                try {
+                  const vnDataUrl = await decryptMediaBlob(vnKey, encVn.iv, encVn.ciphertext);
+                  videoNoteLocalId = `vnote_${decrypted.messageId || env.messageId}`;
+                  await putLocalMediaBlob(videoNoteLocalId, dataUrlToBlob(vnDataUrl));
+                } catch {
+                  // Ignore failed video note decryption
+                }
+              }
+            }
+          }
         }
         let fileLocalId: string | undefined;
         if (decrypted.type === 'file' && decrypted.lightDataUrl) {
@@ -3183,6 +3450,17 @@ export default function App() {
           enc.ivB64,
           'audio/webm'
         );
+        const finalVoiceMsg: ChatMessage = {
+          ...msg,
+          voiceNote: {
+            ...msg.voiceNote!,
+            blobId,
+            keyB64: enc.keyB64,
+            chunkCount: uploadRes.chunkCount,
+            blobUploaded: uploadRes.ok,
+            downloadState: 'ready',
+          },
+        };
         mutateVault((prev) => ({
           ...prev,
           messages: {
@@ -3196,6 +3474,7 @@ export default function App() {
                       blobId,
                       keyB64: enc.keyB64,
                       chunkCount: uploadRes.chunkCount,
+                      blobUploaded: uploadRes.ok,
                       downloadState: 'ready',
                     },
                   }
@@ -3203,12 +3482,14 @@ export default function App() {
             ),
           },
         }));
-        void transmitMessage(contact, msg, {
-          hdBlobId: blobId,
-          hdKeyB64: enc.keyB64,
-          hdChunkCount: uploadRes.chunkCount,
-          voiceTranscript: msg.voiceNote?.transcript,
-        });
+        if (uploadRes.ok) {
+          void transmitMessage(contact, finalVoiceMsg, {
+            hdBlobId: blobId,
+            hdKeyB64: enc.keyB64,
+            hdChunkCount: uploadRes.chunkCount,
+            voiceTranscript: msg.voiceNote?.transcript,
+          });
+        }
       }
     },
     [mutateVault, resolveContactById, transmitMessage]
@@ -3291,11 +3572,31 @@ export default function App() {
         'image/jpeg'
       );
 
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: (prev.messages[contactId] || []).map((m) =>
+            m.id === msgId && m.attachment
+              ? {
+                  ...m,
+                  attachment: {
+                    ...m.attachment,
+                    hdChunkCount: uploadRes.chunkCount,
+                    hdBlobUploaded: uploadRes.ok,
+                  },
+                }
+              : m
+          ),
+        },
+      }));
+
       const finalMsg: ChatMessage = {
         ...initialMsg,
         attachment: {
           ...initialMsg.attachment!,
           hdChunkCount: uploadRes.chunkCount,
+          hdBlobUploaded: uploadRes.ok,
         },
       };
 
@@ -3331,14 +3632,9 @@ export default function App() {
       const localId = `file_${msgId}`;
       const transferId = crypto.randomUUID();
       const keyB64 = generateP2PFileKeyBundle();
-      const actualSize = fileBlob.size || payload.fileSizeBytes;
+      const actualSize = Number.isFinite(fileBlob.size) ? fileBlob.size : payload.fileSizeBytes;
+      const resolvedMime = inferMimeTypeFromName(payload.fileName, payload.mimeType || fileBlob.type);
       const totalChunks = Math.max(1, Math.ceil(Math.max(1, actualSize) / P2P_CHUNK_BYTES));
-
-      // Store raw binary Blob directly in IndexedDB (zero Base64 bloat, zero duplicate zip!)
-      await putLocalMediaBlob(localId, fileBlob);
-
-      // Compute chunk Merkle Root integrity tree (streaming via Blob.slice)
-      const merkle = await computeBlobMerkleTree(fileBlob, P2P_CHUNK_BYTES);
       const sourceEndpoints = buildOrderedSourceEndpoints({
         senderPeerId: currentVault.identity.rendezvousId,
         transferId,
@@ -3358,7 +3654,7 @@ export default function App() {
         reactions: {},
         attachment: {
           fileName: payload.fileName,
-          mimeType: payload.mimeType || fileBlob.type || 'application/octet-stream',
+          mimeType: resolvedMime,
           fileSizeBytes: actualSize,
           lightBytes: actualSize,
           hdAvailable: true,
@@ -3372,15 +3668,15 @@ export default function App() {
           transferProgress: isSelf ? 1 : 0,
           totalChunks,
           receivedChunks: isSelf ? totalChunks : 0,
-          merkleRoot: merkle.rootHash,
           parityEnabled: true,
           vfsEntries: payload.vfsEntries,
           sourceEndpoints,
           activeTier: isSelf ? 'local-lan' : 'global-p2p',
-          activeTierLabel: isSelf ? 'Local Vault' : 'Global P2P',
+          activeTierLabel: isSelf ? 'Local Vault' : 'Preparing…',
         },
       };
 
+      // Insert message optimistically right away so multi-GB Merkle hashing never freezes UI
       mutateVault((prev) => ({
         ...prev,
         messages: {
@@ -3389,38 +3685,95 @@ export default function App() {
         },
       }));
 
-      if (isSelf) return;
+      try {
+        // Store raw binary Blob directly in IndexedDB (zero Base64 bloat, zero duplicate zip!)
+        await putLocalMediaBlob(localId, fileBlob);
 
-      p2pFileEngine.registerOutboundJob({
-        transferId,
-        contactId,
-        peerRendezvousId: contact.rendezvousId,
-        messageId: msgId,
-        localMediaId: localId,
-        fileName: payload.fileName,
-        mimeType: payload.mimeType || fileBlob.type || 'application/octet-stream',
-        fileSizeBytes: actualSize,
-        keyB64,
-        initialState,
-        merkleRoot: merkle.rootHash,
-        parityEnabled: true,
-        endpoints: sourceEndpoints,
-      });
+        // Compute chunk Merkle Root integrity tree (streaming via Blob.slice)
+        const merkle = await computeBlobMerkleTree(fileBlob, P2P_CHUNK_BYTES);
+        const readyTierLabel = isSelf ? 'Local Vault' : 'Global P2P';
 
-      // Send ONLY the compact E2E-encrypted manifest + Merkle root + Source Endpoints
-      void transmitMessage(contact, initialMsg, {
-        hdKeyB64: keyB64,
-        transferId,
-        transferMode: 'hybrid',
-        totalChunks,
-        merkleRoot: merkle.rootHash,
-        chunkHashes: merkle.chunkHashes.length > 0 ? merkle.chunkHashes : undefined,
-        parityEnabled: true,
-        vfsEntries: payload.vfsEntries,
-        sourceEndpoints,
-      });
+        mutateVault((prev) => ({
+          ...prev,
+          messages: {
+            ...prev.messages,
+            [contactId]: (prev.messages[contactId] || []).map((m) =>
+              m.id === msgId && m.attachment
+                ? {
+                    ...m,
+                    attachment: {
+                      ...m.attachment,
+                      merkleRoot: merkle.rootHash,
+                      activeTierLabel: readyTierLabel,
+                    },
+                  }
+                : m
+            ),
+          },
+        }));
+
+        if (isSelf) return;
+
+        p2pFileEngine.registerOutboundJob({
+          transferId,
+          contactId,
+          peerRendezvousId: contact.rendezvousId,
+          messageId: msgId,
+          localMediaId: localId,
+          fileName: payload.fileName,
+          mimeType: resolvedMime,
+          fileSizeBytes: actualSize,
+          keyB64,
+          initialState,
+          merkleRoot: merkle.rootHash,
+          parityEnabled: true,
+          endpoints: sourceEndpoints,
+        });
+
+        const preparedMsg: ChatMessage = {
+          ...initialMsg,
+          attachment: {
+            ...initialMsg.attachment!,
+            merkleRoot: merkle.rootHash,
+            activeTierLabel: readyTierLabel,
+          },
+        };
+
+        // Send ONLY the compact E2E-encrypted manifest + Merkle root + Source Endpoints
+        void transmitMessage(contact, preparedMsg, {
+          hdKeyB64: keyB64,
+          transferId,
+          transferMode: 'hybrid',
+          totalChunks,
+          merkleRoot: merkle.rootHash,
+          chunkHashes: merkle.chunkHashes.length > 0 ? merkle.chunkHashes : undefined,
+          parityEnabled: true,
+          vfsEntries: payload.vfsEntries,
+          sourceEndpoints,
+        });
+      } catch {
+        mutateVault((prev) => ({
+          ...prev,
+          messages: {
+            ...prev.messages,
+            [contactId]: (prev.messages[contactId] || []).map((m) =>
+              m.id === msgId && m.attachment
+                ? {
+                    ...m,
+                    attachment: {
+                      ...m.attachment,
+                      transferState: 'failed',
+                      activeTierLabel: 'Read Failed',
+                    },
+                  }
+                : m
+            ),
+          },
+        }));
+        notify(`Could not prepare "${payload.fileName}" for encrypted transfer.`);
+      }
     },
-    [mutateVault, resolveContactById, transmitMessage]
+    [mutateVault, notify, resolveContactById, transmitMessage]
   );
 
   // Pack an entire folder or multi-file batch into a zero-duplicate Virtual Directory Index and stream via Hybrid Engine
@@ -3447,17 +3800,21 @@ export default function App() {
       const msg = (currentVault.messages[contactId] || []).find((m) => m.id === messageId);
       const att = msg?.attachment;
       if (!msg || !att || !att.localMediaId) return null;
-      if (att.shareLinkUrl) return att.shareLinkUrl;
+      if (!hasHttpRelayAvailable()) return null;
+      if (att.shareLinkUrl && (!att.shareLinkExpiresAt || att.shareLinkExpiresAt > Date.now())) {
+        return att.shareLinkUrl;
+      }
 
       const blob = await getLocalMediaBlob(att.localMediaId);
       if (!blob) return null;
 
-      const transferId = att.transferId || `share_${crypto.randomUUID()}`;
+      // Always keep transferId <= 36 ASCII chars so P2P header never truncates
+      const transferId = att.transferId ? att.transferId.slice(0, 36) : crypto.randomUUID();
       const keyB64 = att.hdKeyB64 || generateP2PFileKeyBundle();
       const totalChunks = Math.max(1, Math.ceil(Math.max(1, blob.size) / P2P_CHUNK_BYTES));
       const merkle = await computeBlobMerkleTree(blob, P2P_CHUNK_BYTES);
 
-      // Seed encrypted chunks + 12.5% binary XOR parity blocks to stateless Hybrid Vault
+      // Seed encrypted chunks + 12.5% encrypted binary XOR parity blocks in concurrent parity-group batches
       const rawKey = base64ToBytes(keyB64);
       const aesKey = await crypto.subtle.importKey(
         'raw',
@@ -3467,37 +3824,51 @@ export default function App() {
         ['encrypt']
       );
       const prefix = rawKey.slice(32, 40);
-      let parityGroup: Uint8Array[] = [];
+      const UPLOAD_CONCURRENCY = 4;
 
-      for (let idx = 0; idx < totalChunks; idx++) {
-        const start = idx * P2P_CHUNK_BYTES;
-        const end = Math.min(blob.size, start + P2P_CHUNK_BYTES);
-        const plainBuf = await blob.slice(start, end).arrayBuffer();
-        parityGroup.push(new Uint8Array(plainBuf));
+      for (let gStart = 0; gStart < totalChunks; gStart += BINARY_PARITY_GROUP_SIZE) {
+        const gEnd = Math.min(totalChunks, gStart + BINARY_PARITY_GROUP_SIZE);
+        const parityGroup: Uint8Array[] = [];
+        const cipherList: Uint8Array[] = [];
 
-        const iv = new Uint8Array(new ArrayBuffer(12));
-        iv.set(prefix.subarray(0, 8), 0);
-        new DataView(iv.buffer).setUint32(8, idx >>> 0, false);
-        const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, plainBuf);
+        for (let idx = gStart; idx < gEnd; idx++) {
+          const start = idx * P2P_CHUNK_BYTES;
+          const end = Math.min(blob.size, start + P2P_CHUNK_BYTES);
+          const plainBuf = await blob.slice(start, end).arrayBuffer();
+          parityGroup.push(new Uint8Array(plainBuf));
 
-        let parityBytes: Uint8Array | undefined;
-        let parityGroupIndex: number | undefined;
-        if (parityGroup.length === BINARY_PARITY_GROUP_SIZE || idx === totalChunks - 1) {
-          parityGroupIndex = Math.floor(idx / BINARY_PARITY_GROUP_SIZE);
-          parityBytes = encodeBinaryParityGroup(parityGroup);
-          parityGroup = [];
+          const iv = new Uint8Array(new ArrayBuffer(12));
+          iv.set(prefix.subarray(0, 8), 0);
+          new DataView(iv.buffer).setUint32(8, idx >>> 0, false);
+          const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, plainBuf);
+          cipherList.push(new Uint8Array(cipherBuf));
         }
 
-        const ok = await uploadHybridEncryptedChunk({
-          transferId,
-          chunkIndex: idx,
-          totalChunks,
-          cipherBytes: new Uint8Array(cipherBuf),
-          parityGroupIndex,
-          parityBytes,
-          tier: 'temp-vault',
-        });
-        if (!ok) return null;
+        const parityGroupIndex = Math.floor(gStart / BINARY_PARITY_GROUP_SIZE);
+        const rawParity = encodeBinaryParityGroup(parityGroup);
+        const parityBytes = await encryptBinaryParityPacket(keyB64, parityGroupIndex, rawParity);
+
+        const lastLocalIdx = gEnd - gStart - 1;
+        for (let off = 0; off <= lastLocalIdx; off += UPLOAD_CONCURRENCY) {
+          const batchEnd = Math.min(lastLocalIdx + 1, off + UPLOAD_CONCURRENCY);
+          const batchIndices = Array.from({ length: batchEnd - off }, (_, k) => off + k);
+          const results = await Promise.all(
+            batchIndices.map((localIdx) =>
+              uploadHybridEncryptedChunk({
+                transferId,
+                chunkIndex: gStart + localIdx,
+                totalChunks,
+                cipherBytes: cipherList[localIdx],
+                parityGroupIndex: localIdx === lastLocalIdx ? parityGroupIndex : undefined,
+                parityBytes: localIdx === lastLocalIdx ? parityBytes : undefined,
+                tier: 'temp-vault',
+              })
+            )
+          );
+          if (results.some((ok) => !ok)) {
+            return null;
+          }
+        }
       }
 
       const endpoints = buildOrderedSourceEndpoints({
@@ -3506,6 +3877,8 @@ export default function App() {
         hasVaultFallback: true,
       });
 
+      const resolvedMime = inferMimeTypeFromName(att.fileName, att.mimeType);
+      const expiresAt = Date.now() + 7 * DAY_MS;
       const manifest: HybridFileManifest = {
         version: 1,
         transferId,
@@ -3525,7 +3898,7 @@ export default function App() {
                 {
                   path: att.fileName,
                   name: att.fileName,
-                  mimeType: att.mimeType || 'application/octet-stream',
+                  mimeType: resolvedMime,
                   sizeBytes: blob.size,
                   offset: 0,
                 },
@@ -3533,7 +3906,7 @@ export default function App() {
         fileKeyB64: keyB64,
         endpoints,
         createdAt: Date.now(),
-        expiresAt: Date.now() + 7 * DAY_MS,
+        expiresAt,
       };
 
       const encryptedManifest = await encryptManifestForShareLink(manifest);
@@ -3563,6 +3936,7 @@ export default function App() {
                     hdKeyB64: keyB64,
                     merkleRoot: merkle.rootHash,
                     shareLinkUrl: shareUrl,
+                    shareLinkExpiresAt: expiresAt,
                   },
                 }
               : m
@@ -3829,7 +4203,11 @@ export default function App() {
       if (!contact) return;
 
       const label = getContactDisplayName(contact);
-      const removedMediaIds = collectMediaIds(current.messages[contactId]);
+      const removedMsgs = current.messages[contactId] || [];
+      removedMsgs.forEach((m) => {
+        if (m.attachment?.transferId) p2pFileEngine.cancelTransfer(m.attachment.transferId);
+      });
+      const removedMediaIds = collectMediaIds(removedMsgs);
       const nextContacts = current.contacts.filter((c) => c.id !== contactId);
       const nextMessages = { ...current.messages };
       delete nextMessages[contactId];
@@ -3872,7 +4250,11 @@ export default function App() {
       const contact = current.contacts.find((c) => c.id === contactId);
       if (!contact) return;
 
-      const clearedMediaIds = collectMediaIds(current.messages[contactId]);
+      const clearedMsgs = current.messages[contactId] || [];
+      clearedMsgs.forEach((m) => {
+        if (m.attachment?.transferId) p2pFileEngine.cancelTransfer(m.attachment.transferId);
+      });
+      const clearedMediaIds = collectMediaIds(clearedMsgs);
       mutateVault((prev) => ({
         ...prev,
         contacts: prev.contacts.map((c) =>
@@ -3903,7 +4285,11 @@ export default function App() {
       if (!contact) return;
 
       const label = getContactDisplayName(contact);
-      const blockedMediaIds = collectMediaIds(current.messages[contactId]);
+      const blockedMsgs = current.messages[contactId] || [];
+      blockedMsgs.forEach((m) => {
+        if (m.attachment?.transferId) p2pFileEngine.cancelTransfer(m.attachment.transferId);
+      });
+      const blockedMediaIds = collectMediaIds(blockedMsgs);
       const blockedEntry = {
         rendezvousId: contact.rendezvousId,
         displayName: label,
@@ -4914,7 +5300,7 @@ export default function App() {
     [mutateVault, resolveContactById, transmitMessage]
   );
 
-  // Send Circular Round Video Note
+  // Send Circular Round Video Note (small notes inline; larger notes chunk-encrypted via Blind Relay)
   const handleSendVideoNote = useCallback(
     async (contactId: string, blob: Blob, durationSec: number, posterDataUrl?: string) => {
       const currentVault = vaultDataRef.current;
@@ -4923,12 +5309,10 @@ export default function App() {
       if (!contact) return;
       const msgId = `vnote-${crypto.randomUUID()}`;
       const localId = `vnote_${msgId}`;
-      const dataUrl = await new Promise<string>((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
-        reader.readAsDataURL(blob);
-      });
-      await putLocalMediaRecord(localId, dataUrl);
+      const mimeType = blob.type || 'video/webm';
+      await putLocalMediaBlob(localId, blob);
+      const dataUrl = await readFileAsDataUrl(blob);
+      const isLargeVideoNote = dataUrl.length > 320_000;
       const now = Date.now();
       const msg: ChatMessage = {
         id: msgId,
@@ -4945,7 +5329,7 @@ export default function App() {
         videoNote: {
           durationSec,
           localMediaId: localId,
-          mimeType: blob.type || 'video/webm',
+          mimeType,
           posterDataUrl,
         },
       };
@@ -4956,15 +5340,71 @@ export default function App() {
           [contactId]: [...(prev.messages[contactId] || []), msg],
         },
       }));
-      if (!contact.isSelfNotes) {
+      if (contact.isSelfNotes) return;
+
+      if (!isLargeVideoNote) {
         void transmitMessage(contact, msg, {
           videoNote: {
             durationSec,
             videoDataUrl: dataUrl,
-            mimeType: blob.type || 'video/webm',
+            mimeType,
             posterDataUrl,
           },
         });
+      } else {
+        const blobId = crypto.randomUUID();
+        const enc = await encryptMediaBlob(dataUrl);
+        const uploadRes = await transportClient.uploadEncryptedBlob(
+          blobId,
+          enc.ciphertextB64,
+          enc.ivB64,
+          mimeType
+        );
+        const finalVnMsg: ChatMessage = {
+          ...msg,
+          videoNote: {
+            ...msg.videoNote!,
+            blobId,
+            keyB64: enc.keyB64,
+            chunkCount: uploadRes.chunkCount,
+            blobUploaded: uploadRes.ok,
+          },
+        };
+        mutateVault((prev) => ({
+          ...prev,
+          messages: {
+            ...prev.messages,
+            [contactId]: (prev.messages[contactId] || []).map((m) =>
+              m.id === msgId && m.videoNote
+                ? {
+                    ...m,
+                    videoNote: {
+                      ...m.videoNote,
+                      blobId,
+                      keyB64: enc.keyB64,
+                      chunkCount: uploadRes.chunkCount,
+                      blobUploaded: uploadRes.ok,
+                    },
+                  }
+                : m
+            ),
+          },
+        }));
+        if (uploadRes.ok) {
+          void transmitMessage(contact, finalVnMsg, {
+            hdBlobId: blobId,
+            hdKeyB64: enc.keyB64,
+            hdChunkCount: uploadRes.chunkCount,
+            videoNote: {
+              durationSec,
+              mimeType,
+              posterDataUrl,
+              blobId,
+              keyB64: enc.keyB64,
+              chunkCount: uploadRes.chunkCount,
+            },
+          });
+        }
       }
     },
     [mutateVault, resolveContactById, transmitMessage]
@@ -5130,6 +5570,10 @@ export default function App() {
     (card: ContactCardData) => {
       const current = vaultDataRef.current;
       if (!current) return;
+      if (card.rendezvousId === current.identity.rendezvousId) {
+        notify("That's your own contact card.");
+        return;
+      }
       const existing = current.contacts.find((c) => c.rendezvousId === card.rendezvousId);
       if (existing) {
         setOpenChatId(existing.id);
@@ -5147,17 +5591,31 @@ export default function App() {
         favorite: false,
         isOnline: false,
         unreadCount: 0,
+        disappearingTimerSec: current.settings.defaultDisappearingTimerSec || 0,
       };
-      mutateVault((prev) => ({
-        ...prev,
-        contacts: [newContact, ...prev.contacts],
-        messages: { ...prev.messages, [newContact.id]: prev.messages[newContact.id] || [] },
-      }));
+      const nextVaultSnapshot: VaultData = {
+        ...current,
+        contacts: [newContact, ...current.contacts],
+        messages: { ...current.messages, [newContact.id]: current.messages[newContact.id] || [] },
+      };
+      mutateVault((prev) => {
+        if (prev.contacts.some((c) => c.rendezvousId === card.rendezvousId)) return prev;
+        return {
+          ...prev,
+          contacts: [newContact, ...prev.contacts],
+          messages: { ...prev.messages, [newContact.id]: prev.messages[newContact.id] || [] },
+        };
+      });
+      transportClient.setKnownContacts(nextVaultSnapshot.contacts.map((c) => c.rendezvousId));
+      transportClient.checkPresence([card.rendezvousId]);
+      void transportClient.ensureDirectDataChannel(card.rendezvousId);
+      void syncContactsSilently(nextVaultSnapshot);
       void sendMutualContactAdd(current.identity, card.rendezvousId, undefined, false);
+      void broadcastProfileToContacts(current.identity, [newContact]);
       setOpenChatId(newContact.id);
       notify(`Added ${card.displayName}.`);
     },
-    [mutateVault, notify, sendMutualContactAdd]
+    [broadcastProfileToContacts, mutateVault, notify, sendMutualContactAdd, syncContactsSilently]
   );
 
   // Background sweeper: expire Disappearing Messages + dispatch due Scheduled Messages
@@ -5241,6 +5699,10 @@ export default function App() {
     (contactId: string, messageId: string) => {
       const current = vaultDataRef.current;
       const contact = current?.contacts.find((c) => c.id === contactId);
+      const targetMsg = (current?.messages[contactId] || []).find((m) => m.id === messageId);
+      if (targetMsg?.attachment?.transferId) {
+        p2pFileEngine.cancelTransfer(targetMsg.attachment.transferId);
+      }
       if (contact) {
         transportClient.sendMessageUnsend(contact.rendezvousId, messageId);
       }
@@ -5871,6 +6333,10 @@ export default function App() {
                           }))
                         }
                         onDeleteMessage={(cid, mid) => {
+                          const victim = (vaultDataRef.current?.messages[cid] || []).find((m) => m.id === mid);
+                          if (victim?.attachment?.transferId) {
+                            p2pFileEngine.cancelTransfer(victim.attachment.transferId);
+                          }
                           mutateVault((prev) => ({
                             ...prev,
                             contacts: prev.contacts.map((c) =>

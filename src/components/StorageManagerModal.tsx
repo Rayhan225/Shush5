@@ -14,6 +14,7 @@ import {
 import type { ChatMessage, Contact, DataUsageStats } from '../types/shush';
 import { getContactDisplayName } from '../data/seedData';
 import {
+  classifyFileKind,
   estimateDataUrlBytes,
   getDeviceStorageEstimate,
   getLocalMediaByteInventory,
@@ -87,8 +88,10 @@ function measureMessageMediaBytes(
       (m.attachment?.hdDownloaded && m.attachment?.fileSizeBytes ? m.attachment.fileSizeBytes : 0) ||
       inlineBytes ||
       0;
-    if (mime.startsWith('video/')) return { category: 'videos', bytes };
-    if (mime.startsWith('image/')) return { category: 'photos', bytes };
+    const kind = classifyFileKind(m.attachment?.fileName || '', mime);
+    if (kind === 'video') return { category: 'videos', bytes };
+    if (kind === 'image') return { category: 'photos', bytes };
+    if (kind === 'audio') return { category: 'voice', bytes };
     return { category: 'files', bytes };
   }
   return { category: 'none', bytes: 0 };

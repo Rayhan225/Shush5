@@ -4,12 +4,31 @@ import type {
   VirtualDirectoryEntry,
 } from '../types/shush';
 import { base64ToBytes, bytesToBase64, bytesToHex, sha256Hex } from '../crypto/vault';
-import { apiUrl, getPublicShareOrigin } from '../config/relayEndpoint';
+import { apiUrl, getPublicShareOrigin, hasHttpRelayAvailable } from '../config/relayEndpoint';
 import { getDriveSession } from '../services/googleDriveBackup';
+import { inferMimeTypeFromName } from '../storage/mediaStore';
 import { BINARY_PARITY_GROUP_SIZE } from './swarmParity';
 
 export const HYBRID_HTTP_SEGMENT_BYTES = 2 * 1024 * 1024; // 2 MB logical HTTP/Range segment size
 export const HYBRID_P2P_CHUNK_BYTES = 48 * 1024; // 48 KB WebRTC SCTP-safe binary chunk size
+
+export interface HybridMeshAdapter {
+  isConnected: () => boolean;
+  publishChunk: (transferId: string, index: number, payload: Record<string, unknown>) => boolean;
+  fetchChunk: (transferId: string, index: number, timeoutMs?: number) => Promise<Record<string, unknown> | null>;
+  publishParity: (transferId: string, groupIndex: number, payload: Record<string, unknown>) => boolean;
+  fetchParity: (transferId: string, groupIndex: number, timeoutMs?: number) => Promise<Record<string, unknown> | null>;
+}
+
+let activeHybridMeshAdapter: HybridMeshAdapter | null = null;
+
+export function registerHybridMeshAdapter(adapter: HybridMeshAdapter | null): void {
+  activeHybridMeshAdapter = adapter;
+}
+
+export function isHybridMeshConnected(): boolean {
+  return Boolean(activeHybridMeshAdapter?.isConnected());
+}
 
 export interface VirtualBundleResult {
   compositeBlob: Blob;
@@ -78,17 +97,18 @@ export function buildVirtualDirectoryBundle(
     const isFolder = Boolean(rel && rel.includes('/'));
     const entryPath = rel || name;
     const rootName = isFolder ? rel!.split('/')[0] || name : name;
+    const resolvedMime = inferMimeTypeFromName(name, f.type);
     return {
       compositeBlob: f,
       rootName,
-      mimeType: f.type || 'application/octet-stream',
+      mimeType: resolvedMime,
       totalBytes: f.size,
       isFolder,
       entries: [
         {
           path: entryPath,
           name,
-          mimeType: f.type || 'application/octet-stream',
+          mimeType: resolvedMime,
           sizeBytes: f.size,
           offset: 0,
         },
@@ -111,7 +131,7 @@ export function buildVirtualDirectoryBundle(
     entries.push({
       path: entryPath,
       name: rawName,
-      mimeType: f.type || 'application/octet-stream',
+      mimeType: inferMimeTypeFromName(rawName, f.type),
       sizeBytes: f.size,
       offset,
     });
@@ -313,6 +333,7 @@ export function buildOrderedSourceEndpoints(opts: {
   byosUrl?: string;
   byosProvider?: HybridSourceEndpoint['byosProvider'];
 }): HybridSourceEndpoint[] {
+  const relayPath = apiUrl(`/api/hybrid/chunk/${encodeURIComponent(opts.transferId)}`);
   const endpoints: HybridSourceEndpoint[] = [
     {
       tier: 'local-lan',
@@ -329,8 +350,8 @@ export function buildOrderedSourceEndpoints(opts: {
     {
       tier: 'blind-relay',
       priority: 3,
-      label: 'Blind Encrypted Relay',
-      relayUrl: apiUrl(`/api/hybrid/chunk/${encodeURIComponent(opts.transferId)}`),
+      label: hasHttpRelayAvailable() ? 'Blind Encrypted Relay' : 'Serverless Mesh Relay',
+      relayUrl: relayPath || undefined,
     },
   ];
   if (opts.byosUrl) {
@@ -342,7 +363,7 @@ export function buildOrderedSourceEndpoints(opts: {
       byosProvider: opts.byosProvider || 'custom',
     });
   }
-  if (opts.hasVaultFallback) {
+  if (opts.hasVaultFallback && hasHttpRelayAvailable()) {
     endpoints.push({
       tier: 'temp-vault',
       priority: 5,
@@ -363,8 +384,11 @@ export async function publishEncryptedHybridManifest(opts: {
   senderPeerId?: string;
   ttlMs?: number;
 }): Promise<boolean> {
+  if (!hasHttpRelayAvailable()) return false;
+  const endpoint = apiUrl('/api/hybrid/manifest');
+  if (!endpoint) return false;
   try {
-    const res = await fetch(apiUrl('/api/hybrid/manifest'), {
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(opts),
@@ -384,8 +408,11 @@ export async function fetchEncryptedHybridManifest(transferId: string): Promise<
   totalBytes: number;
   senderPeerId?: string;
 } | null> {
+  if (!hasHttpRelayAvailable()) return null;
+  const endpoint = apiUrl(`/api/hybrid/manifest/${encodeURIComponent(transferId)}`);
+  if (!endpoint) return null;
   try {
-    const res = await fetch(apiUrl(`/api/hybrid/manifest/${encodeURIComponent(transferId)}`));
+    const res = await fetch(endpoint);
     if (!res.ok) return null;
     return (await res.json()) as {
       transferId: string;
@@ -410,38 +437,65 @@ export async function uploadHybridEncryptedChunk(opts: {
   parityBytes?: Uint8Array;
   tier?: 'blind-relay' | 'temp-vault';
 }): Promise<boolean> {
-  try {
-    const token = await getBlindRelayQuotaToken();
-    const cipherSha256 = await sha256BytesHex(opts.cipherBytes);
-    const res = await fetch(
-      apiUrl(
-        `/api/hybrid/chunk/${encodeURIComponent(opts.transferId)}/${opts.chunkIndex}`
-      ),
-      {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-shush-quota-token': token,
-        },
-        body: JSON.stringify({
-          totalChunks: opts.totalChunks,
-          dataB64: bytesToBase64(opts.cipherBytes),
-          sha256: cipherSha256,
-          parityGroupIndex: opts.parityGroupIndex,
-          parityB64: opts.parityBytes ? bytesToBase64(opts.parityBytes) : undefined,
-          tier: opts.tier || 'blind-relay',
-        }),
-      }
+  const dataB64 = bytesToBase64(opts.cipherBytes);
+  const cipherSha256 = await sha256BytesHex(opts.cipherBytes);
+  const parityB64 = opts.parityBytes ? bytesToBase64(opts.parityBytes) : undefined;
+
+  // 1. Optional HTTP Blind Relay / 7-Day Vault when a relay URL is active
+  if (hasHttpRelayAvailable()) {
+    const endpoint = apiUrl(
+      `/api/hybrid/chunk/${encodeURIComponent(opts.transferId)}/${opts.chunkIndex}`
     );
-    return res.ok;
-  } catch {
-    return false;
+    if (endpoint) {
+      try {
+        const token = await getBlindRelayQuotaToken();
+        const res = await fetch(endpoint, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-shush-quota-token': token,
+          },
+          body: JSON.stringify({
+            totalChunks: opts.totalChunks,
+            dataB64,
+            sha256: cipherSha256,
+            parityGroupIndex: opts.parityGroupIndex,
+            parityB64,
+            tier: opts.tier || 'blind-relay',
+          }),
+        });
+        if (res.ok) return true;
+      } catch {
+        // Fall through to Serverless MQTT Mesh below
+      }
+    }
   }
+
+  // 2. Standalone APK Serverless MQTT-WSS Mesh fallback (zero server needed!)
+  if (
+    opts.tier !== 'temp-vault' &&
+    activeHybridMeshAdapter?.isConnected() &&
+    opts.totalChunks <= 520
+  ) {
+    const chunkOk = activeHybridMeshAdapter.publishChunk(opts.transferId, opts.chunkIndex, {
+      d: dataB64,
+      h: cipherSha256,
+      n: opts.totalChunks,
+    });
+    if (chunkOk && parityB64 !== undefined && opts.parityGroupIndex !== undefined) {
+      activeHybridMeshAdapter.publishParity(opts.transferId, opts.parityGroupIndex, {
+        p: parityB64,
+      });
+    }
+    return chunkOk;
+  }
+
+  return false;
 }
 
 /**
  * Fetches an encrypted chunk from Tier 3/4/5 using HTTP Range when pulling from a contiguous
- * BYOS / Vault URL or directly from the stateless hybrid chunk endpoint.
+ * BYOS / Vault URL, HTTP relay when configured, or Serverless MQTT Mesh inside standalone APKs.
  */
 export async function fetchHybridEncryptedChunk(opts: {
   transferId: string;
@@ -450,45 +504,86 @@ export async function fetchHybridEncryptedChunk(opts: {
   byteRange?: { start: number; end: number };
 }): Promise<{ cipherBytes: Uint8Array; sha256?: string } | null> {
   try {
-    const token = await getBlindRelayQuotaToken();
-
-    if (opts.endpoint.tier === 'byos-cloud' && opts.endpoint.byosUrl && opts.byteRange) {
-      const res = await fetch(opts.endpoint.byosUrl, {
-        headers: {
-          Range: `bytes=${opts.byteRange.start}-${opts.byteRange.end}`,
-        },
-      });
+    if (opts.endpoint.tier === 'byos-cloud' && opts.endpoint.byosUrl) {
+      const headers: Record<string, string> = {};
+      if (opts.byteRange) {
+        headers.Range = `bytes=${opts.byteRange.start}-${opts.byteRange.end}`;
+      }
+      const res = await fetch(opts.endpoint.byosUrl, { headers });
       if (!res.ok) return null;
       const buf = await res.arrayBuffer();
-      return { cipherBytes: new Uint8Array(buf) };
+      const cipherBytes = new Uint8Array(buf);
+      const headerSha = res.headers.get('x-shush-chunk-sha256') || undefined;
+      if (headerSha) {
+        const verified = await sha256BytesHex(cipherBytes);
+        if (verified !== headerSha) return null;
+      }
+      return { cipherBytes, sha256: headerSha };
     }
 
-    const baseUrl =
-      opts.endpoint.tier === 'temp-vault' && opts.endpoint.vaultUrl
-        ? `${opts.endpoint.vaultUrl}/chunk/${opts.chunkIndex}`
-        : apiUrl(
-            `/api/hybrid/chunk/${encodeURIComponent(opts.transferId)}/${opts.chunkIndex}`
-          );
+    if (hasHttpRelayAvailable()) {
+      const baseUrl =
+        opts.endpoint.tier === 'temp-vault' && opts.endpoint.vaultUrl
+          ? `${opts.endpoint.vaultUrl}/chunk/${opts.chunkIndex}`
+          : apiUrl(
+              `/api/hybrid/chunk/${encodeURIComponent(opts.transferId)}/${opts.chunkIndex}`
+            );
 
-    const res = await fetch(baseUrl, {
-      headers: {
-        'x-shush-quota-token': token,
-      },
-    });
-    if (!res.ok) return null;
-    const contentType = res.headers.get('content-type') || '';
-    if (contentType.includes('application/octet-stream')) {
-      const buf = await res.arrayBuffer();
-      return { cipherBytes: new Uint8Array(buf) };
+      if (baseUrl) {
+        try {
+          const token = await getBlindRelayQuotaToken();
+          const res = await fetch(baseUrl, {
+            headers: {
+              'x-shush-quota-token': token,
+            },
+          });
+          if (res.ok) {
+            const contentType = res.headers.get('content-type') || '';
+            if (contentType.includes('application/octet-stream')) {
+              const buf = await res.arrayBuffer();
+              const cipherBytes = new Uint8Array(buf);
+              const headerSha = res.headers.get('x-shush-chunk-sha256') || undefined;
+              if (headerSha) {
+                const verified = await sha256BytesHex(cipherBytes);
+                if (verified !== headerSha) return null;
+              }
+              return { cipherBytes, sha256: headerSha };
+            }
+            const json = (await res.json()) as { dataB64?: string; sha256?: string };
+            if (json.dataB64) {
+              const cipherBytes = base64ToBytes(json.dataB64);
+              if (json.sha256) {
+                const verified = await sha256BytesHex(cipherBytes);
+                if (verified !== json.sha256) return null;
+              }
+              return { cipherBytes, sha256: json.sha256 };
+            }
+          }
+        } catch {
+          // Fall through to Serverless MQTT Mesh
+        }
+      }
     }
-    const json = (await res.json()) as { dataB64?: string; sha256?: string };
-    if (!json.dataB64) return null;
-    const cipherBytes = base64ToBytes(json.dataB64);
-    if (json.sha256) {
-      const verified = await sha256BytesHex(cipherBytes);
-      if (verified !== json.sha256) return null;
+
+    // Serverless MQTT-WSS Mesh Drop-Box fallback (100% standalone inside APK)
+    if (opts.endpoint.tier !== 'temp-vault' && activeHybridMeshAdapter?.isConnected()) {
+      const meshChunk = await activeHybridMeshAdapter.fetchChunk(
+        opts.transferId,
+        opts.chunkIndex,
+        6500
+      );
+      if (meshChunk && typeof meshChunk.d === 'string') {
+        const cipherBytes = base64ToBytes(meshChunk.d);
+        const hash = typeof meshChunk.h === 'string' ? meshChunk.h : undefined;
+        if (hash) {
+          const verified = await sha256BytesHex(cipherBytes);
+          if (verified !== hash) return null;
+        }
+        return { cipherBytes, sha256: hash };
+      }
     }
-    return { cipherBytes, sha256: json.sha256 };
+
+    return null;
   } catch {
     return null;
   }
@@ -498,17 +593,32 @@ export async function fetchHybridParityPacket(
   transferId: string,
   groupIndex: number
 ): Promise<Uint8Array | null> {
-  try {
-    const res = await fetch(
-      apiUrl(`/api/hybrid/parity/${encodeURIComponent(transferId)}/${groupIndex}`)
-    );
-    if (!res.ok) return null;
-    const json = (await res.json()) as { parityB64?: string };
-    if (!json.parityB64) return null;
-    return base64ToBytes(json.parityB64);
-  } catch {
-    return null;
+  if (hasHttpRelayAvailable()) {
+    const endpoint = apiUrl(`/api/hybrid/parity/${encodeURIComponent(transferId)}/${groupIndex}`);
+    if (endpoint) {
+      try {
+        const res = await fetch(endpoint);
+        if (res.ok) {
+          const json = (await res.json()) as { parityB64?: string };
+          if (json.parityB64) return base64ToBytes(json.parityB64);
+        }
+      } catch {
+        // Fall through to Serverless MQTT Mesh
+      }
+    }
   }
+
+  if (activeHybridMeshAdapter?.isConnected()) {
+    try {
+      const meshParity = await activeHybridMeshAdapter.fetchParity(transferId, groupIndex, 4500);
+      if (meshParity && typeof meshParity.p === 'string') {
+        return base64ToBytes(meshParity.p);
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -520,8 +630,11 @@ export async function registerHybridWatchToken(
   peerRendezvousId: string,
   watcherRendezvousId: string
 ): Promise<boolean> {
+  if (!hasHttpRelayAvailable()) return false;
+  const endpoint = apiUrl('/api/hybrid/watch');
+  if (!endpoint) return false;
   try {
-    const res = await fetch(apiUrl('/api/hybrid/watch'), {
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ transferId, peerRendezvousId, watcherRendezvousId }),
@@ -573,4 +686,65 @@ export async function uploadEncryptedDeadDropToGoogleDrive(
 
 export function getParityGroupIndexForChunk(chunkIndex: number): number {
   return Math.floor(chunkIndex / BINARY_PARITY_GROUP_SIZE);
+}
+
+/**
+ * Derives a unique non-colliding 96-bit GCM IV for parity group blocks using high bit 0x80000000
+ * (data chunk indices stay strictly within 0..65535). Prevents zero-knowledge parity leakage on relay servers.
+ */
+function buildParityIv(prefix: Uint8Array, groupIndex: number): Uint8Array<ArrayBuffer> {
+  const iv = new Uint8Array(new ArrayBuffer(12));
+  iv.set(prefix.subarray(0, 8), 0);
+  new DataView(iv.buffer).setUint32(8, (0x80000000 | (groupIndex >>> 0)) >>> 0, false);
+  return iv;
+}
+
+export async function encryptBinaryParityPacket(
+  fileKeyB64: string,
+  groupIndex: number,
+  plainParityBytes: Uint8Array
+): Promise<Uint8Array> {
+  const raw = base64ToBytes(fileKeyB64);
+  if (raw.byteLength < 40) return plainParityBytes;
+  const key = await crypto.subtle.importKey(
+    'raw',
+    raw.slice(0, 32),
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt']
+  );
+  const iv = buildParityIv(raw.slice(32, 40), groupIndex);
+  const plainBuf = plainParityBytes.buffer.slice(
+    plainParityBytes.byteOffset,
+    plainParityBytes.byteOffset + plainParityBytes.byteLength
+  ) as ArrayBuffer;
+  const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plainBuf);
+  return new Uint8Array(cipherBuf);
+}
+
+export async function decryptBinaryParityPacket(
+  fileKeyB64: string,
+  groupIndex: number,
+  cipherParityBytes: Uint8Array
+): Promise<Uint8Array | null> {
+  try {
+    const raw = base64ToBytes(fileKeyB64);
+    if (raw.byteLength < 40) return null;
+    const key = await crypto.subtle.importKey(
+      'raw',
+      raw.slice(0, 32),
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['decrypt']
+    );
+    const iv = buildParityIv(raw.slice(32, 40), groupIndex);
+    const cipherBuf = cipherParityBytes.buffer.slice(
+      cipherParityBytes.byteOffset,
+      cipherParityBytes.byteOffset + cipherParityBytes.byteLength
+    ) as ArrayBuffer;
+    const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipherBuf);
+    return new Uint8Array(plainBuf);
+  } catch {
+    return null;
+  }
 }

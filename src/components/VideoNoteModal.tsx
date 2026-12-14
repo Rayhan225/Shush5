@@ -113,14 +113,25 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({
     posterRef.current = capturePoster();
     const preferred = [
       'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp8',
       'video/webm',
       'video/mp4',
-    ].find((m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m));
-    const rec = new MediaRecorder(stream, {
-      ...(preferred ? { mimeType: preferred } : {}),
-      videoBitsPerSecond: 420_000,
-      audioBitsPerSecond: 32_000,
-    });
+    ].find((m) => typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m));
+    let rec: MediaRecorder;
+    try {
+      rec = new MediaRecorder(stream, {
+        ...(preferred ? { mimeType: preferred } : {}),
+        videoBitsPerSecond: 420_000,
+        audioBitsPerSecond: 32_000,
+      });
+    } catch {
+      try {
+        rec = new MediaRecorder(stream);
+      } catch {
+        setCameraError('Video note recording is not supported on this device.');
+        return;
+      }
+    }
     recorderRef.current = rec;
     rec.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
@@ -202,7 +213,7 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({
         </div>
         <button
           type="button"
-          disabled={phase === 'preview'}
+          disabled={phase !== 'ready'}
           onClick={() => {
             hapticTick(8);
             setFacingMode((f) => (f === 'user' ? 'environment' : 'user'));

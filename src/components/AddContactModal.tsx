@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import QRCode from 'qrcode';
+import jsQR from 'jsqr';
 import { X, Copy, Check, QrCode, Volume2, ImagePlus, RefreshCw } from 'lucide-react';
 import type { UserIdentity } from '../types/shush';
 import { parseHandle } from '../crypto/vault';
@@ -128,6 +129,7 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
         streamRef.current = s;
         if (videoRef.current) {
           videoRef.current.srcObject = s;
+          void videoRef.current.play().catch(() => {});
           setCameraActive(true);
           setCameraError('');
         }
@@ -140,26 +142,58 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
           }
         ).BarcodeDetector;
 
-        if (BarcodeDetectorCtor) {
-          const detector = new BarcodeDetectorCtor({ formats: ['qr_code'] });
-          scanTimer = setInterval(async () => {
-            if (!videoRef.current || videoRef.current.readyState < 2) return;
+        const detector = BarcodeDetectorCtor ? new BarcodeDetectorCtor({ formats: ['qr_code'] }) : null;
+        let scanCanvas: HTMLCanvasElement | null = null;
+        let scanCtx: CanvasRenderingContext2D | null = null;
+
+        scanTimer = setInterval(async () => {
+          const vid = videoRef.current;
+          if (!vid || vid.readyState < 2 || !vid.videoWidth || !vid.videoHeight) return;
+          let decodedRaw = '';
+          if (detector) {
             try {
-              const codes = await detector.detect(videoRef.current);
+              const codes = await detector.detect(vid);
               for (const c of codes) {
-                const parsed = parseHandle(c.rawValue || '');
-                if (parsed) {
-                  stopQrCamera();
-                  setHandleInput(`${parsed.username}#${parsed.specialCode}`);
-                  setInputMode('code');
+                if (c.rawValue && parseHandle(c.rawValue)) {
+                  decodedRaw = c.rawValue;
                   break;
                 }
               }
             } catch {
+              // Fall back to jsQR below
+            }
+          }
+          if (!decodedRaw) {
+            try {
+              const maxSide = 480;
+              const scale = Math.min(1, maxSide / Math.max(vid.videoWidth, vid.videoHeight));
+              const w = Math.max(64, Math.round(vid.videoWidth * scale));
+              const h = Math.max(64, Math.round(vid.videoHeight * scale));
+              if (!scanCanvas) {
+                scanCanvas = document.createElement('canvas');
+                scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
+              }
+              if (scanCanvas && scanCtx) {
+                if (scanCanvas.width !== w || scanCanvas.height !== h) {
+                  scanCanvas.width = w;
+                  scanCanvas.height = h;
+                }
+                scanCtx.drawImage(vid, 0, 0, w, h);
+                const imgData = scanCtx.getImageData(0, 0, w, h);
+                const qr = jsQR(imgData.data, w, h, { inversionAttempts: 'attemptBoth' });
+                if (qr?.data) decodedRaw = qr.data;
+              }
+            } catch {
               // Keep scanning
             }
-          }, 550);
-        }
+          }
+          const parsed = decodedRaw ? parseHandle(decodedRaw) : null;
+          if (parsed) {
+            stopQrCamera();
+            setHandleInput(`${parsed.username}#${parsed.specialCode}`);
+            setInputMode('code');
+          }
+        }, 480);
       })
       .catch(() => {
         if (!cancelled) {
@@ -543,6 +577,8 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
                   if (!file) return;
                   setCameraError('');
                   try {
+                    const bitmap = await createImageBitmap(file);
+                    let decodedRaw = '';
                     const BarcodeDetectorCtor = (
                       window as unknown as {
                         BarcodeDetector?: new (opts: { formats: string[] }) => {
@@ -550,15 +586,34 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
                         };
                       }
                     ).BarcodeDetector;
-                    if (!BarcodeDetectorCtor) {
-                      setCameraError('QR photo scan is not supported on this browser — paste the code instead.');
-                      return;
+                    if (BarcodeDetectorCtor) {
+                      try {
+                        const detector = new BarcodeDetectorCtor({ formats: ['qr_code'] });
+                        const codes = await detector.detect(bitmap);
+                        const match = codes.find((c) => c.rawValue && parseHandle(c.rawValue));
+                        if (match?.rawValue) decodedRaw = match.rawValue;
+                      } catch {
+                        // Fall through to jsQR
+                      }
                     }
-                    const bitmap = await createImageBitmap(file);
-                    const detector = new BarcodeDetectorCtor({ formats: ['qr_code'] });
-                    const codes = await detector.detect(bitmap);
+                    if (!decodedRaw) {
+                      const maxSide = 960;
+                      const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+                      const w = Math.max(1, Math.round(bitmap.width * scale));
+                      const h = Math.max(1, Math.round(bitmap.height * scale));
+                      const canvas = document.createElement('canvas');
+                      canvas.width = w;
+                      canvas.height = h;
+                      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                      if (ctx) {
+                        ctx.drawImage(bitmap, 0, 0, w, h);
+                        const imgData = ctx.getImageData(0, 0, w, h);
+                        const qr = jsQR(imgData.data, w, h, { inversionAttempts: 'attemptBoth' });
+                        if (qr?.data) decodedRaw = qr.data;
+                      }
+                    }
                     bitmap.close();
-                    const found = codes.map((c) => parseHandle(c.rawValue || '')).find(Boolean);
+                    const found = decodedRaw ? parseHandle(decodedRaw) : null;
                     if (found) {
                       stopQrCamera();
                       setHandleInput(`${found.username}#${found.specialCode}`);

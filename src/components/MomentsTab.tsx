@@ -95,8 +95,10 @@ export const MomentsTab: React.FC<MomentsTabProps> = ({
   const [progress, setProgress] = useState(0); // 0..100
   const [replyText, setReplyText] = useState('');
   const [viewersSheetOpen, setViewersSheetOpen] = useState(false);
+  const [videoDurationMs, setVideoDurationMs] = useState<number>(12000);
 
   const holdTimerRef = useRef<number | null>(null);
+  const storyVideoRef = useRef<HTMLVideoElement | null>(null);
   const contactMap = useMemo(() => new Map(contacts.map((c) => [c.id, c])), [contacts]);
 
   useBackHandler(viewersSheetOpen, 105, () => setViewersSheetOpen(false));
@@ -206,12 +208,27 @@ export const MomentsTab: React.FC<MomentsTabProps> = ({
     }
   };
 
+  // Reset duration estimate and pause/resume story video when moment or hold/reply state changes
+  useEffect(() => {
+    setVideoDurationMs(12000);
+  }, [activeMoment?.id]);
+
+  useEffect(() => {
+    const vid = storyVideoRef.current;
+    if (!vid || !viewerOpen || !activeMoment || activeMoment.mediaKind !== 'video') return;
+    if (isPaused || viewersSheetOpen || replyText.length > 0) {
+      vid.pause();
+    } else {
+      void vid.play().catch(() => {});
+    }
+  }, [viewerOpen, activeMoment?.id, activeMoment?.mediaKind, isPaused, viewersSheetOpen, replyText.length]);
+
   // Auto-advance timer with progress bar (pauses while holding, typing reply, or viewing viewers)
   useEffect(() => {
     if (!viewerOpen || !activeMoment || isPaused || viewersSheetOpen || replyText.length > 0) {
       return;
     }
-    const durationMs = activeMoment.mediaKind === 'video' ? 12000 : 5500;
+    const durationMs = activeMoment.mediaKind === 'video' ? videoDurationMs : 5500;
     const stepMs = 60;
     const increment = (stepMs / durationMs) * 100;
 
@@ -227,7 +244,7 @@ export const MomentsTab: React.FC<MomentsTabProps> = ({
     }, stepMs);
 
     return () => window.clearInterval(timer);
-  }, [viewerOpen, activeMoment?.id, isPaused, viewersSheetOpen, replyText.length, groupIdx, itemIdx]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [viewerOpen, activeMoment?.id, isPaused, viewersSheetOpen, replyText.length, groupIdx, itemIdx, videoDurationMs]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const openPlaylistAt = (playlist: StoryGroup[], startGroupIdx: number) => {
     if (!playlist[startGroupIdx] || playlist[startGroupIdx].items.length === 0) return;
@@ -642,11 +659,18 @@ export const MomentsTab: React.FC<MomentsTabProps> = ({
                 </div>
               ) : activeMoment.mediaKind === 'video' && activeMoment.videoDataUrl ? (
                 <video
+                  ref={storyVideoRef}
                   key={activeMoment.id}
                   src={activeMoment.videoDataUrl}
                   autoPlay
                   loop
                   playsInline
+                  onLoadedMetadata={(e) => {
+                    const dur = e.currentTarget.duration;
+                    if (Number.isFinite(dur) && dur > 0.5) {
+                      setVideoDurationMs(Math.min(30_000, Math.max(4_000, Math.round(dur * 1000))));
+                    }
+                  }}
                   className="w-full h-full object-contain"
                 />
               ) : (

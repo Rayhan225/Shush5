@@ -233,7 +233,11 @@ export const ExpressionTray: React.FC<ExpressionTrayProps> = ({
   };
 
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore stale / multi-touch pointer capture error
+    }
     dragStartYRef.current = e.clientY;
     dragStartHRef.current = trayHeight;
     dragMovedRef.current = false;

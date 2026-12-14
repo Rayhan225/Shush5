@@ -3,6 +3,7 @@ import { Ban, Check, Copy, Eraser, Pencil, UserMinus, X } from 'lucide-react';
 import type { Contact } from '../types/shush';
 import { getContactDisplayName } from '../data/seedData';
 import { hapticTick } from '../transport/transportClient';
+import { copyTextSafely } from '../config/relayEndpoint';
 
 interface ProfilePreviewModalProps {
   contact: Contact;
@@ -29,13 +30,11 @@ export const ProfilePreviewModal: React.FC<ProfilePreviewModalProps> = ({
   const shownName = getContactDisplayName(contact);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(contact.handle);
+    const ok = await copyTextSafely(contact.handle);
+    if (ok) {
       hapticTick(10);
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Ignore
     }
   };
 

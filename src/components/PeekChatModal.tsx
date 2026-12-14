@@ -26,7 +26,12 @@ import {
 } from 'lucide-react';
 import type { ChatFontSize, ChatMessage, ChatWallpaperId, Contact } from '../types/shush';
 import { getContactDisplayName } from '../data/seedData';
-import { formatBytes, formatDuration, getLocalMediaRecord } from '../storage/mediaStore';
+import {
+  classifyFileKind,
+  formatBytes,
+  formatDuration,
+  getLocalMediaRecord,
+} from '../storage/mediaStore';
 import {
   RichMessageText,
   formatDaySeparator,
@@ -257,7 +262,8 @@ export const PeekChatModal: React.FC<PeekChatModalProps> = ({
               const imgSrc = resolveAttachmentSrc(msg);
               const isVideoFile =
                 msg.type === 'file' &&
-                Boolean(msg.attachment?.mimeType?.toLowerCase().startsWith('video/'));
+                Boolean(msg.attachment) &&
+                classifyFileKind(msg.attachment!.fileName, msg.attachment!.mimeType) === 'video';
               const isFramelessMedia =
                 !isPinned &&
                 !msg.replyTo &&

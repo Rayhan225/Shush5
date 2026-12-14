@@ -212,6 +212,7 @@ export interface VoiceNoteData {
   blobId?: string;
   keyB64?: string;
   chunkCount?: number;
+  blobUploaded?: boolean;
   downloadState?: 'ready' | 'downloading' | 'failed';
   transcript?: string;
 }
@@ -259,6 +260,10 @@ export interface VideoNoteData {
   localMediaId?: string;
   mimeType?: string;
   posterDataUrl?: string;
+  blobId?: string;
+  keyB64?: string;
+  chunkCount?: number;
+  blobUploaded?: boolean;
 }
 
 export interface ScheduledMessageItem {
@@ -337,6 +342,7 @@ export interface AttachmentData {
   hdBlobId?: string;
   hdKeyB64?: string;
   hdChunkCount?: number;
+  hdBlobUploaded?: boolean;
   hdProgress?: number;
   localMediaId?: string;
   savedToDevice?: boolean;
@@ -361,6 +367,7 @@ export interface AttachmentData {
   vfsEntries?: VirtualDirectoryEntry[];
   sourceEndpoints?: HybridSourceEndpoint[];
   shareLinkUrl?: string;
+  shareLinkExpiresAt?: number;
 }
 
 export interface ChatMessage {

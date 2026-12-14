@@ -19,6 +19,7 @@ import type { Contact, MomentAudience, MomentLifetime, MomentMediaKind } from '.
 import { getContactDisplayName } from '../data/seedData';
 import { useBackHandler } from '../utils/backNavigation';
 import { hapticTick } from '../transport/transportClient';
+import { classifyFileKind } from '../storage/mediaStore';
 
 export interface ComposedMomentPayload {
   mediaKind: MomentMediaKind;
@@ -201,6 +202,18 @@ export const MomentComposerOverlay: React.FC<MomentComposerOverlayProps> = ({
 
     return () => {
       cancelled = true;
+      if (recordTimerRef.current !== null) {
+        window.clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        try {
+          recorderRef.current.stop();
+        } catch {
+          // Ignore stop error on unmount
+        }
+      }
+      setIsRecordingVideo(false);
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
@@ -281,18 +294,33 @@ export const MomentComposerOverlay: React.FC<MomentComposerOverlayProps> = ({
     }
     hapticTick(16);
     const chunks: BlobPart[] = [];
-    const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
-      ? 'video/webm;codecs=vp8,opus'
-      : MediaRecorder.isTypeSupported('video/mp4')
-        ? 'video/mp4'
-        : 'video/webm';
-    const rec = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 1_200_000 });
+    const preferred = [
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp8',
+      'video/webm',
+      'video/mp4',
+    ].find((m) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m));
+    let rec: MediaRecorder;
+    try {
+      rec = new MediaRecorder(stream, {
+        ...(preferred ? { mimeType: preferred } : {}),
+        videoBitsPerSecond: 1_200_000,
+      });
+    } catch {
+      try {
+        rec = new MediaRecorder(stream);
+      } catch {
+        onNotify('Could not start video recording on this device.');
+        return;
+      }
+    }
     recorderRef.current = rec;
     rec.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0) chunks.push(ev.data);
     };
     rec.onstop = async () => {
-      const blob = new Blob(chunks, { type: mimeType });
+      const resolvedMime = rec.mimeType || preferred || 'video/webm';
+      const blob = new Blob(chunks, { type: resolvedMime });
       if (blob.size > 0) {
         const dataUrl = await readBlobAsDataUrl(blob);
         setCapturedVideo(dataUrl);
@@ -317,7 +345,7 @@ export const MomentComposerOverlay: React.FC<MomentComposerOverlayProps> = ({
     e.target.value = '';
     if (!file) return;
     try {
-      if (file.type.startsWith('video/')) {
+      if (classifyFileKind(file.name, file.type) === 'video') {
         if (file.size > 12 * 1024 * 1024) {
           onNotify('Choose a shorter video clip (under 12 MB) for Moments.');
           return;

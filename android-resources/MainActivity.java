@@ -5,7 +5,9 @@ import android.accounts.Account;
 import android.accounts.AccountManager;
 import android.app.Activity;
 import android.app.KeyguardManager;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -41,6 +43,7 @@ import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
@@ -49,6 +52,7 @@ import androidx.biometric.BiometricPrompt;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.RemoteInput;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ContentInfoCompat;
 import androidx.core.view.ViewCompat;
@@ -116,6 +120,7 @@ public class MainActivity extends BridgeActivity {
     private String pendingSharedText = "";
     private volatile String pendingSharedPayloadJson = "";
     private volatile String pendingNotificationActionJson = "";
+    private volatile String pendingDeepLinkQuery = "";
     private volatile boolean currentlyOnline = true;
     private volatile boolean secureWindowFlag = false;
     private BiometricPrompt activeBiometricPrompt = null;
@@ -136,7 +141,20 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private static final class NativeTempOpenSession {
+        final File file;
+        final FileOutputStream outputStream;
+        final String mimeType;
+
+        NativeTempOpenSession(File file, FileOutputStream outputStream, String mimeType) {
+            this.file = file;
+            this.outputStream = outputStream;
+            this.mimeType = mimeType;
+        }
+    }
+
     private final ConcurrentHashMap<String, NativeFileSaveSession> activeNativeFileSaves = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, NativeTempOpenSession> activeNativeTempOpens = new ConcurrentHashMap<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -153,14 +171,26 @@ public class MainActivity extends BridgeActivity {
             ViewCompat.setOnApplyWindowInsetsListener(rootContent, (v, insets) -> {
                 Insets imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime());
                 Insets sysInsets = insets.getInsets(WindowInsetsCompat.Type.systemBars());
-                int bottomPad = Math.max(0, imeInsets.bottom - sysInsets.bottom);
-                v.setPadding(0, 0, 0, bottomPad);
+                if (Build.VERSION.SDK_INT >= 35) {
+                    // Android 15+ enforces edge-to-edge globally: pad top & nav bar insets explicitly
+                    v.setPadding(
+                            sysInsets.left,
+                            sysInsets.top,
+                            sysInsets.right,
+                            Math.max(sysInsets.bottom, imeInsets.bottom)
+                    );
+                } else {
+                    int bottomPad = Math.max(0, imeInsets.bottom - sysInsets.bottom);
+                    v.setPadding(0, 0, 0, bottomPad);
+                }
                 return insets;
             });
         }
 
         captureShareIntent(getIntent());
         captureNotificationActionIntent(getIntent());
+        captureDeepLinkIntent(getIntent());
+        pruneStaleTempPreviewFiles();
         configureWebView();
         registerBackNavigationHandler();
         registerNetworkMonitor();
@@ -176,6 +206,9 @@ public class MainActivity extends BridgeActivity {
         }
         if (captureNotificationActionIntent(intent)) {
             dispatchPendingNotificationActionToWeb();
+        }
+        if (captureDeepLinkIntent(intent)) {
+            dispatchPendingDeepLinkToWeb();
         }
     }
 
@@ -978,7 +1011,7 @@ public class MainActivity extends BridgeActivity {
                     // Use fallback name
                 }
 
-                final int maxBytes = 12 * 1024 * 1024;
+                final int maxBytes = 18 * 1024 * 1024;
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 int total = 0;
                 try (InputStream is = getContentResolver().openInputStream(uri)) {
@@ -987,7 +1020,14 @@ public class MainActivity extends BridgeActivity {
                     int n;
                     while ((n = is.read(buf)) != -1) {
                         total += n;
-                        if (total > maxBytes) return;
+                        if (total > maxBytes) {
+                            runOnUiThread(() -> Toast.makeText(
+                                    MainActivity.this,
+                                    "Files over 18 MB: open a Shush chat and tap + to stream any size (up to multi-GB).",
+                                    Toast.LENGTH_LONG
+                            ).show());
+                            return;
+                        }
                         baos.write(buf, 0, n);
                     }
                 }
@@ -1037,6 +1077,62 @@ public class MainActivity extends BridgeActivity {
         String payload = pendingNotificationActionJson;
         if (payload == null || payload.isEmpty()) return;
         dispatchEventToWeb("shush:notification-action", payload);
+    }
+
+    private boolean captureDeepLinkIntent(Intent intent) {
+        if (intent == null) return false;
+        if (!Intent.ACTION_VIEW.equals(intent.getAction())) return false;
+        Uri data = intent.getData();
+        if (data == null) return false;
+        String encodedQuery = data.getEncodedQuery();
+        if (encodedQuery != null && !encodedQuery.trim().isEmpty()) {
+            pendingDeepLinkQuery = encodedQuery.trim();
+            return true;
+        }
+        String host = data.getHost();
+        String path = data.getPath();
+        if ("invite".equalsIgnoreCase(host) && path != null && path.length() > 1) {
+            try {
+                String handle = path.startsWith("/") ? path.substring(1) : path;
+                pendingDeepLinkQuery = "invite=" + URLEncoder.encode(handle, "UTF-8");
+                return true;
+            } catch (Exception ignored) {
+                // Ignore malformed invite path
+            }
+        }
+        return false;
+    }
+
+    private void dispatchPendingDeepLinkToWeb() {
+        String query = pendingDeepLinkQuery;
+        if (query == null || query.isEmpty()) return;
+        try {
+            JSONObject detail = new JSONObject();
+            detail.put("query", query);
+            dispatchEventToWeb("shush:deep-link", detail.toString());
+        } catch (Exception ignored) {
+            // Ignore
+        }
+    }
+
+    private void pruneStaleTempPreviewFiles() {
+        mediaExecutor.execute(() -> {
+            try {
+                File previewDir = new File(getCacheDir(), "shush_preview");
+                if (!previewDir.exists() || !previewDir.isDirectory()) return;
+                File[] files = previewDir.listFiles();
+                if (files == null) return;
+                long cutoff = System.currentTimeMillis() - (2L * 60L * 60L * 1000L);
+                for (File f : files) {
+                    if (f != null && f.isFile() && f.lastModified() < cutoff) {
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                    }
+                }
+            } catch (Exception ignored) {
+                // Best-effort cache sweep
+            }
+        });
     }
 
     private void dispatchPendingShareToWeb() {
@@ -1735,17 +1831,25 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void startKeepAliveService(String rendezvousId) {
             if (rendezvousId == null || rendezvousId.trim().isEmpty()) return;
-            Intent svc = new Intent(MainActivity.this, ShushKeepAliveService.class);
-            svc.setAction(ShushKeepAliveService.ACTION_START);
-            svc.putExtra(ShushKeepAliveService.EXTRA_RENDEZVOUS_ID, rendezvousId.trim());
-            ContextCompat.startForegroundService(MainActivity.this, svc);
+            try {
+                Intent svc = new Intent(MainActivity.this, ShushKeepAliveService.class);
+                svc.setAction(ShushKeepAliveService.ACTION_START);
+                svc.putExtra(ShushKeepAliveService.EXTRA_RENDEZVOUS_ID, rendezvousId.trim());
+                ContextCompat.startForegroundService(MainActivity.this, svc);
+            } catch (Exception ignored) {
+                // Ignore if OS rejects background foreground-service start
+            }
         }
 
         @JavascriptInterface
         public void stopKeepAliveService() {
-            Intent svc = new Intent(MainActivity.this, ShushKeepAliveService.class);
-            svc.setAction(ShushKeepAliveService.ACTION_STOP);
-            startService(svc);
+            try {
+                Intent svc = new Intent(MainActivity.this, ShushKeepAliveService.class);
+                svc.setAction(ShushKeepAliveService.ACTION_STOP);
+                startService(svc);
+            } catch (Exception ignored) {
+                // Ignore if service was not running
+            }
         }
 
         @JavascriptInterface
@@ -1884,6 +1988,14 @@ public class MainActivity extends BridgeActivity {
                     ContentValues done = new ContentValues();
                     done.put(MediaStore.Downloads.IS_PENDING, 0);
                     getContentResolver().update(session.mediaStoreUri, done, null, null);
+                } else if (session.legacyFile != null && session.legacyFile.exists()) {
+                    try {
+                        Intent mediaScan = new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE);
+                        mediaScan.setData(Uri.fromFile(session.legacyFile));
+                        sendBroadcast(mediaScan);
+                    } catch (Exception ignored) {
+                        // Best-effort media scan
+                    }
                 }
                 return true;
             } catch (Exception e) {
@@ -1915,6 +2027,109 @@ public class MainActivity extends BridgeActivity {
                     getContentResolver().delete(session.mediaStoreUri, null, null);
                 } else if (session.legacyFile != null && session.legacyFile.exists()) {
                     session.legacyFile.delete();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public boolean beginNativeTempOpen(String transferId, String fileName, String mimeType) {
+            if (transferId == null || transferId.trim().isEmpty()) return false;
+            abortNativeTempOpen(transferId);
+            try {
+                String safeName = (fileName == null || fileName.trim().isEmpty())
+                        ? ("shush_preview_" + System.currentTimeMillis() + ".bin")
+                        : fileName.trim().replaceAll("[\\\\/:*?\"<>|]", "_");
+                String resolvedMime = (mimeType == null || mimeType.trim().isEmpty())
+                        ? "application/octet-stream"
+                        : mimeType.trim();
+                if ("application/octet-stream".equalsIgnoreCase(resolvedMime)
+                        && safeName.toLowerCase().endsWith(".pdf")) {
+                    resolvedMime = "application/pdf";
+                }
+                File previewDir = new File(getCacheDir(), "shush_preview");
+                if (!previewDir.exists()) previewDir.mkdirs();
+                File outFile = new File(previewDir, System.currentTimeMillis() + "_" + safeName);
+                FileOutputStream fos = new FileOutputStream(outFile);
+                activeNativeTempOpens.put(transferId, new NativeTempOpenSession(outFile, fos, resolvedMime));
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean appendNativeTempChunk(String transferId, String base64Chunk) {
+            if (transferId == null || base64Chunk == null) return false;
+            NativeTempOpenSession session = activeNativeTempOpens.get(transferId);
+            if (session == null) return false;
+            try {
+                byte[] chunkBytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+                synchronized (session) {
+                    session.outputStream.write(chunkBytes);
+                }
+                return true;
+            } catch (Exception e) {
+                abortNativeTempOpen(transferId);
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean finishNativeTempOpen(String transferId, String mimeType) {
+            if (transferId == null) return false;
+            NativeTempOpenSession session = activeNativeTempOpens.remove(transferId);
+            if (session == null) return false;
+            try {
+                synchronized (session) {
+                    session.outputStream.flush();
+                    session.outputStream.close();
+                }
+                String resolvedMime = (mimeType != null && !mimeType.trim().isEmpty())
+                        ? mimeType.trim()
+                        : session.mimeType;
+                if ("application/octet-stream".equalsIgnoreCase(resolvedMime)
+                        && session.file.getName().toLowerCase().endsWith(".pdf")) {
+                    resolvedMime = "application/pdf";
+                }
+                Uri contentUri = FileProvider.getUriForFile(
+                        MainActivity.this,
+                        getPackageName() + ".fileprovider",
+                        session.file
+                );
+                Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                viewIntent.setDataAndType(contentUri, resolvedMime);
+                viewIntent.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK
+                );
+                startActivity(viewIntent);
+                return true;
+            } catch (ActivityNotFoundException noApp) {
+                //noinspection ResultOfMethodCallIgnored
+                session.file.delete();
+                return false;
+            } catch (Exception e) {
+                //noinspection ResultOfMethodCallIgnored
+                session.file.delete();
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void abortNativeTempOpen(String transferId) {
+            if (transferId == null) return;
+            NativeTempOpenSession session = activeNativeTempOpens.remove(transferId);
+            if (session == null) return;
+            try {
+                synchronized (session) {
+                    session.outputStream.close();
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                if (session.file.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    session.file.delete();
                 }
             } catch (Exception ignored) {
             }
@@ -1963,6 +2178,13 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String consumePendingDeepLink() {
+            String out = pendingDeepLinkQuery;
+            pendingDeepLinkQuery = "";
+            return out != null ? out : "";
+        }
+
+        @JavascriptInterface
         public boolean setAppIconDisguise(String disguiseId) {
             try {
                 SharedPreferences prefs = getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE);
@@ -1986,7 +2208,7 @@ public class MainActivity extends BridgeActivity {
                 if (sm == null || !sm.isRequestPinShortcutSupported()) return false;
                 Intent launch = new Intent(MainActivity.this, MainActivity.class);
                 launch.setAction(Intent.ACTION_VIEW);
-                launch.setData(Uri.parse("https://shush.app/?invite=" + URLEncoder.encode(handle, "UTF-8")));
+                launch.setData(Uri.parse("shush://app/?invite=" + URLEncoder.encode(handle, "UTF-8")));
 
                 Icon shortcutIcon = Icon.createWithResource(MainActivity.this, R.mipmap.ic_launcher);
                 if (avatarDataUrl != null && avatarDataUrl.contains(",")) {
@@ -2011,6 +2233,35 @@ public class MainActivity extends BridgeActivity {
                         .setIntent(launch)
                         .build();
                 return sm.requestPinShortcut(info, null);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean copyToClipboard(String text) {
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm == null) return false;
+                cm.setPrimaryClip(ClipData.newPlainText("Shush", text != null ? text : ""));
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openExternalUrl(String rawUrl) {
+            try {
+                if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+                String clean = rawUrl.trim();
+                if (!clean.startsWith("https://") && !clean.startsWith("http://")) {
+                    return false;
+                }
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(clean));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+                return true;
             } catch (Exception e) {
                 return false;
             }

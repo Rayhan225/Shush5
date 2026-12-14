@@ -22,12 +22,21 @@ rm -rf android
 npx cap add android
 
 echo "4/6 Applying Shush MainActivity, manifest permissions, share targets & custom notification icon..."
-mkdir -p android/app/src/main/res/drawable android/app/src/main/res/values android/app/src/main/java/app/shush/messenger
+mkdir -p android/app/src/main/res/drawable android/app/src/main/res/values android/app/src/main/res/xml android/app/src/main/java/app/shush/messenger
 cp -f android-resources/MainActivity.java android/app/src/main/java/app/shush/messenger/MainActivity.java
 cp -f android-resources/ShushKeepAliveService.java android/app/src/main/java/app/shush/messenger/ShushKeepAliveService.java
 cp -f android-resources/ShushBootReceiver.java android/app/src/main/java/app/shush/messenger/ShushBootReceiver.java
 cp -f android-resources/ic_stat_shush.xml android/app/src/main/res/drawable/ic_stat_shush.xml
 cp -f android-resources/shush_colors.xml android/app/src/main/res/values/shush_colors.xml
+
+cat > android/app/src/main/res/xml/file_paths.xml <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path name="my_images" path="." />
+    <cache-path name="shush_cache" path="." />
+    <files-path name="shush_files" path="." />
+</paths>
+EOF
 
 node -e '
 const fs = require("fs");
@@ -54,8 +63,8 @@ if (!xml.includes("default_notification_icon")) {
   xml = xml.replace(/<application([^>]*)>/, `<application$1>${metaBlock}`);
 }
 
-// Add multi-app Share Target intent filters inside <activity>
-const shareFilters = `
+// Add multi-app Share Target intent filters (text, images, video, audio, PDFs, and all files) + shush:// deep link
+const shareAndDeepLinkFilters = `
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -65,10 +74,38 @@ const shareFilters = `
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="shush" />
             </intent-filter>`;
 
 if (!xml.includes("android.intent.action.SEND")) {
-  xml = xml.replace("</activity>", `${shareFilters}\n        </activity>`);
+  xml = xml.replace("</activity>", `${shareAndDeepLinkFilters}\n        </activity>`);
+}
+
+if (!xml.includes("androidx.core.content.FileProvider")) {
+  xml = xml.replace(
+    "</application>",
+    `        <provider\n            android:name="androidx.core.content.FileProvider"\n            android:authorities="\${applicationId}.fileprovider"\n            android:exported="false"\n            android:grantUriPermissions="true">\n            <meta-data\n                android:name="android.support.FILE_PROVIDER_PATHS"\n                android:resource="@xml/file_paths" />\n        </provider>\n    </application>`
+  );
 }
 
 if (!xml.includes("ShushKeepAliveService")) {
@@ -86,6 +123,8 @@ const perms = [
   "android.permission.CAMERA",
   "android.permission.RECORD_AUDIO",
   "android.permission.MODIFY_AUDIO_SETTINGS",
+  "android.permission.ACCESS_FINE_LOCATION",
+  "android.permission.ACCESS_COARSE_LOCATION",
   "android.permission.VIBRATE",
   "android.permission.USE_BIOMETRIC",
   "android.permission.USE_FINGERPRINT",
@@ -103,11 +142,25 @@ const toInsert = perms
 const features = `
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
     <uses-feature android:name="android.hardware.fingerprint" android:required="false" />
     <uses-feature android:name="android.hardware.biometrics.face" android:required="false" />`;
 
-if (toInsert) {
-  xml = xml.replace("</manifest>", `${toInsert}${xml.includes("android.hardware.camera") ? "" : features}\n</manifest>`);
+const queriesBlock = xml.includes("<queries>")
+  ? ""
+  : `
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="*/*" />
+        </intent>
+    </queries>`;
+
+if (toInsert || queriesBlock) {
+  xml = xml.replace(
+    "</manifest>",
+    `${toInsert}${xml.includes("android.hardware.camera") ? "" : features}${queriesBlock}\n</manifest>`
+  );
 }
 
 fs.writeFileSync(p, xml, "utf8");
@@ -134,6 +187,15 @@ if (!gradle.includes("com.google.android.gms:play-services-auth")) {
 if (gradleChanged) {
   fs.writeFileSync(gradlePath, gradle, "utf8");
   console.log("Added androidx.biometric and play-services-auth to android/app/build.gradle.");
+}
+
+// Keep @JavascriptInterface & native services/receivers in release ProGuard/R8 builds
+const proguardPath = "android/app/proguard-rules.pro";
+const existingProguard = fs.existsSync(proguardPath) ? fs.readFileSync(proguardPath, "utf8") : "";
+if (!existingProguard.includes("app.shush.messenger")) {
+  const keepRules = `\n# Shush native WebView bridge & background services\n-keep class app.shush.messenger.** { *; }\n-keepclassmembers class * {\n    @android.webkit.JavascriptInterface <methods>;\n}\n`;
+  fs.writeFileSync(proguardPath, existingProguard + keepRules, "utf8");
+  console.log("Updated android/app/proguard-rules.pro with Shush keep rules.");
 }
 '
 

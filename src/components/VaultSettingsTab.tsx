@@ -70,11 +70,17 @@ import {
   clearAllLocalMedia,
   createAvatarDataUrl,
   getDeviceStorageEstimate,
+  saveBlobToDevice,
 } from '../storage/mediaStore';
 import { SHUSH_THEMES } from '../data/themes';
 import type { DevicePowerNetworkState } from '../hooks/useDevicePowerNetwork';
-import { getShushAndroidBridge } from '../config/relayEndpoint';
-import { hapticTick, playNotificationTone } from '../transport/transportClient';
+import {
+  getCustomRelayOrigin,
+  getShushAndroidBridge,
+  isNativeCapacitorRuntime,
+  setCustomRelayOrigin,
+} from '../config/relayEndpoint';
+import { hapticTick, playNotificationTone, transportClient } from '../transport/transportClient';
 import { useBackHandler } from '../utils/backNavigation';
 import { SUPPORTED_LANGUAGES, getDefaultPreferredLanguage } from '../utils/translator';
 import {
@@ -233,6 +239,8 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
   const [langPickerOpen, setLangPickerOpen] = useState(false);
   const [langSearch, setLangSearch] = useState('');
   const [blockedListOpen, setBlockedListOpen] = useState(false);
+  const [customRelayDraft, setCustomRelayDraft] = useState<string>(() => getCustomRelayOrigin());
+  const [activeCustomRelay, setActiveCustomRelay] = useState<string>(() => getCustomRelayOrigin());
   useBackHandler(langPickerOpen, 80, () => setLangPickerOpen(false));
   useBackHandler(blockedListOpen, 80, () => setBlockedListOpen(false));
 
@@ -538,14 +546,9 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
     try {
       const { fileName, content } = await exportEncryptedBackupBundle(backupPass, vaultData);
       const blob = new Blob([content], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = fileName;
-      a.click();
-      URL.revokeObjectURL(url);
+      const saved = await saveBlobToDevice(blob, fileName);
       onMarkBackedUp();
-      onNotify('Backup file downloaded.');
+      onNotify(saved ? 'Backup saved to Downloads.' : 'Could not export backup file.');
       setBackupSheet(null);
       setBackupPass('');
     } finally {
@@ -2231,6 +2234,59 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
               <ShieldCheck className="w-4 h-4" />
               Grant Camera, Mic &amp; Notification Access
             </button>
+          </div>
+
+          {/* Standalone Transport & Optional Self-Hosted Relay */}
+          <div className="px-4 py-3.5 space-y-2.5">
+            <div className="flex items-start gap-3">
+              <Radio className="w-5 h-5 text-[var(--shush-secondary)] shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-medium">Standalone Network &amp; Relay</div>
+                <div className="text-xs text-[var(--shush-muted)]">
+                  {activeCustomRelay
+                    ? `Serverless Mesh + P2P + Relay (${activeCustomRelay})`
+                    : isNativeCapacitorRuntime()
+                      ? 'Serverless Global Mesh + Direct P2P active (no server needed)'
+                      : 'Global Mesh + WebRTC P2P + Origin Relay active'}
+                </div>
+              </div>
+            </div>
+            <div className="pl-8 space-y-2">
+              <div className="flex items-center gap-2">
+                <input
+                  type="url"
+                  value={customRelayDraft}
+                  onChange={(e) => setCustomRelayDraft(e.target.value)}
+                  placeholder="Optional custom relay URL (https://...)"
+                  className="flex-1 min-w-0 h-9 px-3 rounded-xl bg-[var(--shush-bg)] border border-[var(--shush-border)] text-xs font-mono focus:outline-none focus:border-[var(--shush-accent)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticTick(8);
+                    const saved = setCustomRelayOrigin(customRelayDraft);
+                    if (customRelayDraft.trim() && !saved) {
+                      onNotify('Enter a valid https:// or http:// relay URL.');
+                      return;
+                    }
+                    setCustomRelayDraft(saved);
+                    setActiveCustomRelay(saved);
+                    transportClient.refreshRelayConfig();
+                    onNotify(
+                      saved
+                        ? 'Custom relay saved and activated.'
+                        : 'Switched to 100% serverless Standalone Mesh + P2P.'
+                    );
+                  }}
+                  className="h-9 px-3 rounded-xl bg-[var(--shush-elevated)] text-xs font-semibold shrink-0"
+                >
+                  {customRelayDraft.trim() ? 'Save' : 'Clear'}
+                </button>
+              </div>
+              <p className="text-[11px] text-[var(--shush-muted)] leading-snug">
+                Leave empty for standalone APK messaging, calls, and files via encrypted MQTT Mesh + Direct P2P.
+              </p>
+            </div>
           </div>
         </section>
         )}

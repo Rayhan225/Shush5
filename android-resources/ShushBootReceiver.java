@@ -27,6 +27,10 @@ public class ShushBootReceiver extends BroadcastReceiver {
         Intent svc = new Intent(context, ShushKeepAliveService.class);
         svc.setAction(ShushKeepAliveService.ACTION_START);
         svc.putExtra(ShushKeepAliveService.EXTRA_RENDEZVOUS_ID, rid.trim());
-        ContextCompat.startForegroundService(context, svc);
+        try {
+            ContextCompat.startForegroundService(context, svc);
+        } catch (Exception ignored) {
+            // Android 15+ may restrict dataSync FGS launch from BOOT_COMPLETED; MainActivity starts it on next launch
+        }
     }
 }

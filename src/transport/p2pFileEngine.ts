@@ -17,13 +17,17 @@ import {
   putLocalMediaBlob,
   putTransferBitmapRecord,
 } from '../storage/mediaStore';
-import { getShushAndroidBridge } from '../config/relayEndpoint';
+import { getShushAndroidBridge, hasHttpRelayAvailable } from '../config/relayEndpoint';
 import { getCallIceServers } from './callEngine';
 import { transportClient } from './transportClient';
 import {
+  computeBlobMerkleTree,
+  decryptBinaryParityPacket,
+  encryptBinaryParityPacket,
   fetchHybridEncryptedChunk,
   fetchHybridParityPacket,
   getParityGroupIndexForChunk,
+  isHybridMeshConnected,
   registerHybridWatchToken,
   sha256BytesHex,
   uploadHybridEncryptedChunk,
@@ -72,6 +76,7 @@ export interface OutboundP2PFileJob {
   pausedByUser: boolean;
   sending: boolean;
   seedingFallback: boolean;
+  relaySeeded: boolean;
   peerRequested: boolean;
   restartScan: boolean;
   sentCount: number;
@@ -84,6 +89,7 @@ export interface OutboundP2PFileJob {
   merkleRoot?: string;
   parityEnabled?: boolean;
   endpoints?: HybridSourceEndpoint[];
+  fallbackTimer?: ReturnType<typeof setTimeout> | null;
 }
 
 export interface InboundP2PFileJob {
@@ -101,7 +107,11 @@ export interface InboundP2PFileJob {
   receivedSet: Set<number>;
   completing: boolean;
   pullingFallback: boolean;
+  fallbackAttempts: number;
   lastChunkRxTs: number;
+  lastPersistTs: number;
+  lastWantSentTs: number;
+  lastWantCount: number;
   stallTimer: ReturnType<typeof setTimeout> | null;
   lastSpeedTs: number;
   lastSpeedBytes: number;
@@ -219,6 +229,62 @@ export class ShushP2PFileEngine {
     }
   }
 
+  /**
+   * Retries any pending Blind Relay seeding for offline-queued files and re-polls waiting inbound jobs
+   * whenever local network/relay connectivity is restored.
+   */
+  public onTransportConnected() {
+    for (const job of this.outbound.values()) {
+      const ch = this.channels.get(job.peerRendezvousId);
+      const dcOpen = Boolean(ch?.dc && ch.dc.readyState === 'open');
+      if (
+        !job.pausedByUser &&
+        !job.relaySeeded &&
+        job.state !== 'completed' &&
+        job.state !== 'canceled' &&
+        job.fileSizeBytes <= MAX_AUTO_RELAY_SEED_BYTES &&
+        (!this.onlinePeers.has(job.peerRendezvousId) || !dcOpen)
+      ) {
+        if (!this.onlinePeers.has(job.peerRendezvousId)) {
+          void this.seedHybridRelayFallback(job);
+        } else {
+          this.scheduleOutboundFallbackSeed(job, 3500);
+        }
+      }
+    }
+    for (const job of this.inbound.values()) {
+      if (!job.pausedByUser && job.state !== 'completed' && job.state !== 'canceled') {
+        job.fallbackAttempts = 0;
+        this.scheduleStallFailover(job, 600);
+      }
+    }
+  }
+
+  private scheduleOutboundFallbackSeed(job: OutboundP2PFileJob, delayMs = 3500) {
+    if (job.fallbackTimer) clearTimeout(job.fallbackTimer);
+    if (
+      job.pausedByUser ||
+      job.relaySeeded ||
+      job.state === 'completed' ||
+      job.state === 'canceled' ||
+      job.fileSizeBytes > MAX_AUTO_RELAY_SEED_BYTES
+    ) {
+      return;
+    }
+    job.fallbackTimer = setTimeout(() => {
+      job.fallbackTimer = null;
+      const curState = job.state as P2PTransferState;
+      if (job.pausedByUser || job.relaySeeded || curState === 'completed' || curState === 'canceled') {
+        return;
+      }
+      const ch = this.channels.get(job.peerRendezvousId);
+      const dcOpen = Boolean(ch?.dc && ch.dc.readyState === 'open');
+      if (!dcOpen || (job.sentCount === 0 && !this.onlinePeers.has(job.peerRendezvousId))) {
+        void this.seedHybridRelayFallback(job);
+      }
+    }, delayMs);
+  }
+
   public registerOutboundJob(params: {
     transferId: string;
     contactId: string;
@@ -234,12 +300,13 @@ export class ShushP2PFileEngine {
     parityEnabled?: boolean;
     endpoints?: HybridSourceEndpoint[];
   }): OutboundP2PFileJob {
+    const safeTransferId = params.transferId.slice(0, 36);
     const totalChunks = Math.max(1, Math.ceil(Math.max(1, params.fileSizeBytes) / P2P_CHUNK_BYTES));
-    const existing = this.outbound.get(params.transferId);
+    const existing = this.outbound.get(safeTransferId);
     if (existing) return existing;
 
     const job: OutboundP2PFileJob = {
-      transferId: params.transferId,
+      transferId: safeTransferId,
       contactId: params.contactId,
       peerRendezvousId: params.peerRendezvousId,
       messageId: params.messageId,
@@ -253,6 +320,7 @@ export class ShushP2PFileEngine {
       pausedByUser: params.initialState === 'paused',
       sending: false,
       seedingFallback: false,
+      relaySeeded: false,
       peerRequested: false,
       restartScan: false,
       sentCount: 0,
@@ -272,13 +340,14 @@ export class ShushP2PFileEngine {
       void this.ensureFileChannel(job.peerRendezvousId);
     }
 
-    // If peer is offline (or auto-seed size fits), proactively seed encrypted chunks + parity to Tier 3 Blind Relay
-    if (
-      !job.pausedByUser &&
-      !this.onlinePeers.has(job.peerRendezvousId) &&
-      job.fileSizeBytes <= MAX_AUTO_RELAY_SEED_BYTES
-    ) {
-      void this.seedHybridRelayFallback(job);
+    // Seed encrypted chunks + parity immediately when peer is offline,
+    // or after a brief 3.5s grace period if P2P ICE fails behind carrier CGNAT.
+    if (!job.pausedByUser && job.fileSizeBytes <= MAX_AUTO_RELAY_SEED_BYTES) {
+      if (!this.onlinePeers.has(job.peerRendezvousId)) {
+        void this.seedHybridRelayFallback(job);
+      } else {
+        this.scheduleOutboundFallbackSeed(job, 3500);
+      }
     }
     return job;
   }
@@ -299,28 +368,34 @@ export class ShushP2PFileEngine {
     parityEnabled?: boolean;
     endpoints?: HybridSourceEndpoint[];
   }): Promise<InboundP2PFileJob> {
-    const existing = this.inbound.get(params.transferId);
+    const safeTransferId = params.transferId.slice(0, 36);
+    const existing = this.inbound.get(safeTransferId);
     if (existing) return existing;
 
     const [alreadyReceived, persistedBitmap] = await Promise.all([
-      listBinaryP2PChunkIndices(params.transferId),
-      getTransferBitmapRecord(params.transferId),
+      listBinaryP2PChunkIndices(safeTransferId),
+      getTransferBitmapRecord(safeTransferId),
     ]);
     const totalChunks = Math.max(
       1,
       params.totalChunks || Math.ceil(Math.max(1, params.fileSizeBytes) / P2P_CHUNK_BYTES)
     );
+    const alreadySet = new Set<number>(alreadyReceived);
     const mergedIndices = new Set<number>(alreadyReceived);
-    if (persistedBitmap?.verifiedBitmap) {
+    if (persistedBitmap?.verifiedRanges) {
+      for (const idx of this.expandRangesToSet(persistedBitmap.verifiedRanges, totalChunks)) {
+        if (alreadySet.has(idx)) mergedIndices.add(idx);
+      }
+    } else if (persistedBitmap?.verifiedBitmap) {
       for (let i = 0; i < persistedBitmap.verifiedBitmap.length && i < totalChunks; i++) {
-        if (persistedBitmap.verifiedBitmap[i] === 1 && alreadyReceived.includes(i)) {
+        if (persistedBitmap.verifiedBitmap[i] === 1 && alreadySet.has(i)) {
           mergedIndices.add(i);
         }
       }
     }
 
     const job: InboundP2PFileJob = {
-      transferId: params.transferId,
+      transferId: safeTransferId,
       contactId: params.contactId,
       peerRendezvousId: params.peerRendezvousId,
       messageId: params.messageId,
@@ -334,7 +409,11 @@ export class ShushP2PFileEngine {
       receivedSet: mergedIndices,
       completing: false,
       pullingFallback: false,
+      fallbackAttempts: 0,
       lastChunkRxTs: Date.now(),
+      lastPersistTs: 0,
+      lastWantSentTs: 0,
+      lastWantCount: -1,
       stallTimer: null,
       lastSpeedTs: Date.now(),
       lastSpeedBytes: mergedIndices.size * P2P_CHUNK_BYTES,
@@ -355,11 +434,7 @@ export class ShushP2PFileEngine {
 
     if (!job.pausedByUser) {
       // Request chunks from sender over direct P2P immediately
-      this.sendControl(job.peerRendezvousId, {
-        p2pAction: 'file-want',
-        transferId: job.transferId,
-        haveRanges: this.compressIndicesToRanges(job.receivedSet),
-      });
+      this.sendFileWant(job);
       void this.ensureFileChannel(job.peerRendezvousId);
 
       // Schedule 3s failover check to Tier 3/4/5 HTTP endpoints if P2P hasn't delivered
@@ -393,6 +468,9 @@ export class ShushP2PFileEngine {
       out.state = this.onlinePeers.has(out.peerRendezvousId) ? 'transferring' : 'waiting-peer';
       this.emitOutbound(out);
       this.sendControl(out.peerRendezvousId, { p2pAction: 'file-resume', transferId });
+      if (!this.onlinePeers.has(out.peerRendezvousId) && !out.relaySeeded && out.fileSizeBytes <= MAX_AUTO_RELAY_SEED_BYTES) {
+        void this.seedHybridRelayFallback(out);
+      }
       void this.ensureFileChannel(out.peerRendezvousId).then(() => {
         void this.pumpOutboundJob(out);
       });
@@ -401,15 +479,12 @@ export class ShushP2PFileEngine {
     const inb = this.inbound.get(transferId);
     if (inb) {
       inb.pausedByUser = false;
+      inb.fallbackAttempts = 0;
       inb.state = 'waiting-peer';
       this.emitInbound(inb);
-      this.sendControl(inb.peerRendezvousId, {
-        p2pAction: 'file-want',
-        transferId: inb.transferId,
-        haveRanges: this.compressIndicesToRanges(inb.receivedSet),
-      });
+      this.sendFileWant(inb, true);
       void this.ensureFileChannel(inb.peerRendezvousId);
-      this.scheduleStallFailover(inb);
+      this.scheduleStallFailover(inb, 800);
     }
   }
 
@@ -418,6 +493,10 @@ export class ShushP2PFileEngine {
     if (out) {
       out.pausedByUser = true;
       out.state = 'canceled';
+      if (out.fallbackTimer) {
+        clearTimeout(out.fallbackTimer);
+        out.fallbackTimer = null;
+      }
       this.sendControl(out.peerRendezvousId, { p2pAction: 'file-cancel', transferId });
       this.emitOutbound(out);
       this.syncAndroidTransferNotification(out.transferId, out.fileName, 0, out.fileSizeBytes, false);
@@ -486,11 +565,28 @@ export class ShushP2PFileEngine {
       const out = this.outbound.get(transferId);
       if (!out || out.state === 'canceled' || out.state === 'completed') return;
       const ranges = Array.isArray(msg.haveRanges) ? (msg.haveRanges as Array<[number, number]>) : [];
-      out.acknowledgedSet = this.expandRangesToSet(ranges, out.totalChunks);
-      out.sentCount = out.acknowledgedSet.size;
+      const haveSet = this.expandRangesToSet(ranges, out.totalChunks);
+      const isResync = msg.resync === true;
+      if (!out.peerRequested || isResync) {
+        out.acknowledgedSet = haveSet;
+        out.sentCount = out.acknowledgedSet.size;
+        out.restartScan = true;
+      } else {
+        for (const idx of haveSet) {
+          out.acknowledgedSet.add(idx);
+        }
+        out.sentCount = out.acknowledgedSet.size;
+      }
       out.peerRequested = true;
-      out.restartScan = true;
-      if (!out.pausedByUser) {
+      if (
+        msg.needFallback === true &&
+        !out.pausedByUser &&
+        !out.relaySeeded &&
+        out.fileSizeBytes <= MAX_AUTO_RELAY_SEED_BYTES
+      ) {
+        void this.seedHybridRelayFallback(out);
+      }
+      if (!out.pausedByUser && !out.sending && out.acknowledgedSet.size < out.totalChunks) {
         void this.ensureFileChannel(fromPeerId).then(() => {
           void this.pumpOutboundJob(out);
         });
@@ -519,11 +615,7 @@ export class ShushP2PFileEngine {
     if (action === 'file-resume') {
       const inb = this.inbound.get(transferId);
       if (inb && !inb.pausedByUser && inb.state !== 'completed') {
-        this.sendControl(fromPeerId, {
-          p2pAction: 'file-want',
-          transferId: inb.transferId,
-          haveRanges: this.compressIndicesToRanges(inb.receivedSet),
-        });
+        this.sendFileWant(inb);
       }
       const out = this.outbound.get(transferId);
       if (out && !out.pausedByUser && out.state !== 'completed') {
@@ -539,6 +631,10 @@ export class ShushP2PFileEngine {
     if (action === 'file-complete') {
       const out = this.outbound.get(transferId);
       if (out) {
+        if (out.fallbackTimer) {
+          clearTimeout(out.fallbackTimer);
+          out.fallbackTimer = null;
+        }
         out.state = 'completed';
         out.sentCount = out.totalChunks;
         out.speedBps = 0;
@@ -553,6 +649,10 @@ export class ShushP2PFileEngine {
     if (action === 'file-cancel') {
       const out = this.outbound.get(transferId);
       if (out) {
+        if (out.fallbackTimer) {
+          clearTimeout(out.fallbackTimer);
+          out.fallbackTimer = null;
+        }
         out.state = 'canceled';
         this.emitOutbound(out);
         this.syncAndroidTransferNotification(out.transferId, out.fileName, 0, out.fileSizeBytes, false);
@@ -593,16 +693,28 @@ export class ShushP2PFileEngine {
     });
   }
 
+  private sendFileWant(job: InboundP2PFileJob, forceResync = false, needFallback = false) {
+    const now = Date.now();
+    if (!forceResync && !needFallback && now - job.lastWantSentTs < 300 && job.receivedSet.size === job.lastWantCount) {
+      return;
+    }
+    job.lastWantSentTs = now;
+    job.lastWantCount = job.receivedSet.size;
+    this.sendControl(job.peerRendezvousId, {
+      p2pAction: 'file-want',
+      transferId: job.transferId,
+      haveRanges: this.compressIndicesToRanges(job.receivedSet),
+      resync: forceResync || undefined,
+      needFallback: needFallback || undefined,
+    });
+  }
+
   private async tryResumePeerTransfers(peerRendezvousId: string) {
     let hasWork = false;
     for (const job of this.inbound.values()) {
       if (job.peerRendezvousId === peerRendezvousId && !job.pausedByUser && job.state !== 'completed') {
         hasWork = true;
-        this.sendControl(peerRendezvousId, {
-          p2pAction: 'file-want',
-          transferId: job.transferId,
-          haveRanges: this.compressIndicesToRanges(job.receivedSet),
-        });
+        this.sendFileWant(job, true);
       }
     }
     for (const job of this.outbound.values()) {
@@ -630,19 +742,21 @@ export class ShushP2PFileEngine {
           job.speedBps = 0;
           this.emitOutbound(job);
         }
+        // Seamless offline continuity: if peer dropped mid-transfer, seed remainder to Blind Relay
+        if (!job.pausedByUser && !job.relaySeeded && job.fileSizeBytes <= MAX_AUTO_RELAY_SEED_BYTES) {
+          void this.seedHybridRelayFallback(job);
+        }
       }
     }
     for (const job of this.inbound.values()) {
-      if (job.peerRendezvousId === peerRendezvousId) {
-        if (job.stallTimer) {
-          clearTimeout(job.stallTimer);
-          job.stallTimer = null;
-        }
+      if (job.peerRendezvousId === peerRendezvousId && !job.pausedByUser && job.state !== 'completed' && job.state !== 'canceled') {
         if (job.state === 'transferring' || job.state === 'connecting') {
           job.state = 'waiting-peer';
           job.speedBps = 0;
           this.emitInbound(job);
         }
+        // Continue pulling from Blind Relay / 7-Day Vault even after peer goes offline
+        this.scheduleStallFailover(job, 600);
       }
     }
   }
@@ -754,11 +868,7 @@ export class ShushP2PFileEngine {
       // Request missing chunks for any pending inbound jobs
       for (const inb of this.inbound.values()) {
         if (inb.peerRendezvousId === peerId && !inb.pausedByUser && inb.state !== 'completed') {
-          this.sendControl(peerId, {
-            p2pAction: 'file-want',
-            transferId: inb.transferId,
-            haveRanges: this.compressIndicesToRanges(inb.receivedSet),
-          });
+          this.sendFileWant(inb);
         }
       }
       // For outbound jobs: if receiver already sent file-want, pump immediately; otherwise nudge receiver to send haveRanges
@@ -941,32 +1051,33 @@ export class ShushP2PFileEngine {
       return;
     }
 
-    const blob = await getLocalMediaBlob(job.localMediaId);
-    if (!blob) {
-      job.state = 'failed';
-      this.emitOutbound(job);
-      this.onNotify?.(`Local file "${job.fileName}" is no longer available to stream.`);
-      return;
-    }
-
-    const cryptoMat = await this.getOrImportKey(job.transferId, job.keyB64);
-    if (!cryptoMat) {
-      job.state = 'failed';
-      this.emitOutbound(job);
-      return;
-    }
-
     job.sending = true;
-    job.state = 'transferring';
-    job.lastSpeedTs = Date.now();
-    job.lastSpeedBytes = job.acknowledgedSet.size * P2P_CHUNK_BYTES;
-    this.emitOutbound(job);
-
-    const idBytes = encodeTransferIdFixed(job.transferId);
-
-    const getJobState = (): P2PTransferState => job.state;
-
     try {
+      const blob = await getLocalMediaBlob(job.localMediaId);
+      if (!blob) {
+        job.state = 'failed';
+        this.emitOutbound(job);
+        this.onNotify?.(`Local file "${job.fileName}" is no longer available to stream.`);
+        return;
+      }
+
+      const cryptoMat = await this.getOrImportKey(job.transferId, job.keyB64);
+      if (!cryptoMat) {
+        job.state = 'failed';
+        this.emitOutbound(job);
+        return;
+      }
+
+      job.state = 'transferring';
+      job.lastSpeedTs = Date.now();
+      job.lastSpeedBytes = job.acknowledgedSet.size * P2P_CHUNK_BYTES;
+      this.emitOutbound(job);
+
+      const idBytes = encodeTransferIdFixed(job.transferId);
+
+      const getJobState = (): P2PTransferState => job.state;
+
+      try {
       do {
         job.restartScan = false;
         for (let idx = 0; idx < job.totalChunks; idx++) {
@@ -984,12 +1095,40 @@ export class ShushP2PFileEngine {
             continue;
           }
 
-          if (dc.bufferedAmount > HIGH_WATER_MARK) {
-            const ok = await this.waitForBufferDrain(dc);
+          let stalledWaits = 0;
+          while (dc.bufferedAmount > HIGH_WATER_MARK) {
+            const drained = await this.waitForBufferDrain(dc);
             const afterState = getJobState();
-            if (!ok || job.pausedByUser || afterState === 'canceled' || afterState === 'paused' || afterState === 'completed') {
+            if (
+              !drained ||
+              job.pausedByUser ||
+              afterState === 'canceled' ||
+              afterState === 'paused' ||
+              afterState === 'completed' ||
+              dc.readyState !== 'open'
+            ) {
               break;
             }
+            if (dc.bufferedAmount > HIGH_WATER_MARK) {
+              stalledWaits++;
+              if (stalledWaits >= 8) {
+                job.state = 'waiting-peer';
+                job.speedBps = 0;
+                this.emitOutbound(job);
+                break;
+              }
+            }
+          }
+          const postDrainState = getJobState();
+          if (
+            dc.readyState !== 'open' ||
+            dc.bufferedAmount > HIGH_WATER_MARK ||
+            job.pausedByUser ||
+            postDrainState === 'canceled' ||
+            postDrainState === 'paused' ||
+            postDrainState === 'completed'
+          ) {
+            break;
           }
 
           const start = idx * P2P_CHUNK_BYTES;
@@ -1031,11 +1170,12 @@ export class ShushP2PFileEngine {
         getJobState() === 'transferring' &&
         dc.readyState === 'open'
       );
-    } catch {
-      if (job.state === 'transferring') {
-        job.state = 'waiting-peer';
-        job.speedBps = 0;
-        this.emitOutbound(job);
+      } catch {
+        if (job.state === 'transferring') {
+          job.state = 'waiting-peer';
+          job.speedBps = 0;
+          this.emitOutbound(job);
+        }
       }
     } finally {
       job.sending = false;
@@ -1052,6 +1192,7 @@ export class ShushP2PFileEngine {
     const job = this.inbound.get(transferId);
     if (!job || job.pausedByUser || job.state === 'canceled' || job.state === 'completed') return;
     if (job.peerRendezvousId !== fromPeerId) return;
+    if (totalChunks > 0 && totalChunks !== job.totalChunks) return;
     if (chunkIndex >= job.totalChunks) return;
     if (job.receivedSet.has(chunkIndex)) return;
 
@@ -1080,15 +1221,17 @@ export class ShushP2PFileEngine {
 
       await putBinaryP2PChunk(job.transferId, chunkIndex, plainBytes);
       job.receivedSet.add(chunkIndex);
-      job.lastChunkRxTs = Date.now();
+      const rxNow = Date.now();
+      job.lastChunkRxTs = rxNow;
       job.activeTier = 'global-p2p';
       job.activeTierLabel = 'Global P2P';
-      if (totalChunks > 0 && job.totalChunks !== totalChunks) {
-        job.totalChunks = totalChunks;
-      }
       job.state = 'transferring';
 
-      if (job.receivedSet.size % 8 === 0 || job.receivedSet.size >= job.totalChunks) {
+      if (
+        job.receivedSet.size >= job.totalChunks ||
+        (job.receivedSet.size % 32 === 0 && rxNow - job.lastPersistTs >= 1200)
+      ) {
+        job.lastPersistTs = rxNow;
         void this.persistInboundBitmap(job);
       }
 
@@ -1118,7 +1261,7 @@ export class ShushP2PFileEngine {
     }
   }
 
-  private scheduleStallFailover(job: InboundP2PFileJob) {
+  private scheduleStallFailover(job: InboundP2PFileJob, delayMs = STALL_FAILOVER_MS) {
     if (job.stallTimer) clearTimeout(job.stallTimer);
     if (job.pausedByUser || job.state === 'completed' || job.state === 'canceled') return;
     if (job.receivedSet.size >= job.totalChunks) return;
@@ -1133,28 +1276,21 @@ export class ShushP2PFileEngine {
       ) {
         return;
       }
-      // 1. Nudge P2P peer if online
+      // 1. Nudge P2P peer if online and ask for fallback seeding if P2P stalled
       if (this.onlinePeers.has(job.peerRendezvousId)) {
-        this.sendControl(job.peerRendezvousId, {
-          p2pAction: 'file-want',
-          transferId: job.transferId,
-          haveRanges: this.compressIndicesToRanges(job.receivedSet),
-        });
+        this.sendFileWant(job, true, job.receivedSet.size === 0 || Date.now() - job.lastChunkRxTs >= 2500);
       }
-      // 2. Seamless Mid-Transfer Failover to Tier 3/4/5 HTTP / Range sources without restarting
+      // 2. Seamless Mid-Transfer Failover to Tier 3/4/5 (Serverless Mesh, HTTP Relay, BYOS) without restarting
       void this.pullFromHybridFallback(job);
-    }, STALL_FAILOVER_MS);
+    }, delayMs);
   }
 
   private async persistInboundBitmap(job: InboundP2PFileJob) {
-    const bitmap = new Array<number>(job.totalChunks).fill(0);
-    for (const idx of job.receivedSet) {
-      if (idx >= 0 && idx < job.totalChunks) bitmap[idx] = 1;
-    }
+    const verifiedRanges = this.compressIndicesToRanges(job.receivedSet);
     await putTransferBitmapRecord({
       transferId: job.transferId,
       totalChunks: job.totalChunks,
-      verifiedBitmap: bitmap,
+      verifiedRanges,
       merkleRoot: job.merkleRoot,
       activeTier: job.activeTier,
       updatedAt: Date.now(),
@@ -1162,49 +1298,75 @@ export class ShushP2PFileEngine {
   }
 
   public async seedHybridRelayFallback(job: OutboundP2PFileJob): Promise<boolean> {
-    if (job.seedingFallback || job.state === 'canceled') return false;
+    if (job.seedingFallback || job.relaySeeded || job.state === 'canceled') return job.relaySeeded;
+    if (!hasHttpRelayAvailable() && !isHybridMeshConnected()) return false;
     job.seedingFallback = true;
     try {
       const blob = await getLocalMediaBlob(job.localMediaId);
       const cryptoMat = await this.getOrImportKey(job.transferId, job.keyB64);
       if (!blob || !cryptoMat) return false;
 
-      let groupPlainBufs: Uint8Array[] = [];
-      for (let idx = 0; idx < job.totalChunks; idx++) {
-        if (job.state === 'canceled') return false;
-        const start = idx * P2P_CHUNK_BYTES;
-        const end = Math.min(blob.size, start + P2P_CHUNK_BYTES);
-        const plainBuf = await blob.slice(start, end).arrayBuffer();
-        const plainBytes = new Uint8Array(plainBuf);
-        groupPlainBufs.push(plainBytes);
+      const useHttp = hasHttpRelayAvailable();
+      const UPLOAD_CONCURRENCY = useHttp ? 4 : 1;
+      for (let gStart = 0; gStart < job.totalChunks; gStart += BINARY_PARITY_GROUP_SIZE) {
+        if ((job.state as P2PTransferState) === 'canceled') return false;
+        const gEnd = Math.min(job.totalChunks, gStart + BINARY_PARITY_GROUP_SIZE);
+        const groupPlainBufs: Uint8Array[] = [];
+        const groupCiphers: Uint8Array[] = [];
 
-        const iv = buildChunkIv(cryptoMat.prefix, idx);
-        const cipherBuf = await crypto.subtle.encrypt(
-          { name: 'AES-GCM', iv },
-          cryptoMat.key,
-          plainBuf
-        );
+        for (let idx = gStart; idx < gEnd; idx++) {
+          const start = idx * P2P_CHUNK_BYTES;
+          const end = Math.min(blob.size, start + P2P_CHUNK_BYTES);
+          const plainBuf = await blob.slice(start, end).arrayBuffer();
+          groupPlainBufs.push(new Uint8Array(plainBuf));
+          const iv = buildChunkIv(cryptoMat.prefix, idx);
+          const cipherBuf = await crypto.subtle.encrypt(
+            { name: 'AES-GCM', iv },
+            cryptoMat.key,
+            plainBuf
+          );
+          groupCiphers.push(new Uint8Array(cipherBuf));
+        }
 
         let parityBytes: Uint8Array | undefined;
         let parityGroupIndex: number | undefined;
-        const isEndOfGroup =
-          groupPlainBufs.length === BINARY_PARITY_GROUP_SIZE || idx === job.totalChunks - 1;
-        if (job.parityEnabled && isEndOfGroup) {
-          parityGroupIndex = getParityGroupIndexForChunk(idx);
-          parityBytes = encodeBinaryParityGroup(groupPlainBufs);
-          groupPlainBufs = [];
+        if (job.parityEnabled) {
+          parityGroupIndex = getParityGroupIndexForChunk(gStart);
+          const rawParity = encodeBinaryParityGroup(groupPlainBufs);
+          parityBytes = await encryptBinaryParityPacket(job.keyB64, parityGroupIndex, rawParity);
         }
 
-        await uploadHybridEncryptedChunk({
-          transferId: job.transferId,
-          chunkIndex: idx,
-          totalChunks: job.totalChunks,
-          cipherBytes: new Uint8Array(cipherBuf),
-          parityGroupIndex,
-          parityBytes,
-          tier: 'blind-relay',
-        });
+        const lastLocalIdx = gEnd - gStart - 1;
+        for (let off = 0; off <= lastLocalIdx; off += UPLOAD_CONCURRENCY) {
+          if ((job.state as P2PTransferState) === 'canceled') return false;
+          const batchEnd = Math.min(lastLocalIdx + 1, off + UPLOAD_CONCURRENCY);
+          const batchIndices = Array.from(
+            { length: batchEnd - off },
+            (_, k) => off + k
+          );
+          const results = await Promise.all(
+            batchIndices.map((localIdx) =>
+              uploadHybridEncryptedChunk({
+                transferId: job.transferId,
+                chunkIndex: gStart + localIdx,
+                totalChunks: job.totalChunks,
+                cipherBytes: groupCiphers[localIdx],
+                parityGroupIndex: localIdx === lastLocalIdx ? parityGroupIndex : undefined,
+                parityBytes: localIdx === lastLocalIdx ? parityBytes : undefined,
+                tier: 'blind-relay',
+              })
+            )
+          );
+          if (results.some((ok) => !ok)) {
+            return false;
+          }
+          // When uploading via public MQTT Mesh (no HTTP relay), pace cleanly to respect broker burst limits
+          if (!useHttp && gStart + off + 1 < job.totalChunks) {
+            await new Promise((r) => setTimeout(r, 95));
+          }
+        }
       }
+      job.relaySeeded = true;
       return true;
     } catch {
       return false;
@@ -1217,37 +1379,36 @@ export class ShushP2PFileEngine {
     if (job.pullingFallback || job.pausedByUser || job.completing || job.state === 'completed' || job.state === 'canceled') {
       return;
     }
-    const cryptoMat = await this.getOrImportKey(job.transferId, job.keyB64);
-    if (!cryptoMat) return;
-
-    const fallbackEndpoints: HybridSourceEndpoint[] = (
-      job.endpoints && job.endpoints.length > 0
-        ? job.endpoints
-        : [
-            {
-              tier: 'blind-relay' as const,
-              priority: 3,
-              label: 'Blind Encrypted Relay',
-            },
-          ]
-    )
-      .filter((ep) => ep.tier === 'blind-relay' || ep.tier === 'byos-cloud' || ep.tier === 'temp-vault')
-      .sort((a, b) => a.priority - b.priority);
-
-    if (fallbackEndpoints.length === 0) {
-      if (!this.onlinePeers.has(job.peerRendezvousId)) {
-        job.state = 'waiting-peer';
-        this.emitInbound(job);
-        if (this.myRendezvousId) {
-          void registerHybridWatchToken(job.transferId, job.peerRendezvousId, this.myRendezvousId);
-        }
-      }
-      return;
-    }
-
     job.pullingFallback = true;
     let pulledAny = false;
     try {
+      const cryptoMat = await this.getOrImportKey(job.transferId, job.keyB64);
+      if (!cryptoMat) return;
+
+      const fallbackEndpoints: HybridSourceEndpoint[] = (
+        job.endpoints && job.endpoints.length > 0
+          ? job.endpoints
+          : [
+              {
+                tier: 'blind-relay' as const,
+                priority: 3,
+                label: 'Blind Encrypted Relay',
+              },
+            ]
+      )
+        .filter((ep) => ep.tier === 'blind-relay' || ep.tier === 'byos-cloud' || ep.tier === 'temp-vault')
+        .sort((a, b) => a.priority - b.priority);
+
+      if (fallbackEndpoints.length === 0) {
+        if (!this.onlinePeers.has(job.peerRendezvousId)) {
+          job.state = 'waiting-peer';
+          this.emitInbound(job);
+          if (this.myRendezvousId) {
+            void registerHybridWatchToken(job.transferId, job.peerRendezvousId, this.myRendezvousId);
+          }
+        }
+        return;
+      }
       const missing: number[] = [];
       for (let i = 0; i < job.totalChunks; i++) {
         if (!job.receivedSet.has(i)) missing.push(i);
@@ -1259,7 +1420,8 @@ export class ShushP2PFileEngine {
 
       const CONCURRENCY = 4;
       for (let start = 0; start < missing.length; start += CONCURRENCY) {
-        if (job.pausedByUser || job.state === 'canceled' || job.state === 'completed') break;
+        const liveState = job.state as P2PTransferState;
+        if (job.pausedByUser || liveState === 'canceled' || liveState === 'completed') break;
         const batch = missing.slice(start, start + CONCURRENCY);
         await Promise.all(
           batch.map(async (chunkIndex) => {
@@ -1312,20 +1474,33 @@ export class ShushP2PFileEngine {
           }
           if (missingInGroup.length === 1) {
             const groupIdx = getParityGroupIndexForChunk(gStart);
-            const parityPacket = await fetchHybridParityPacket(job.transferId, groupIdx);
-            if (parityPacket) {
-              const groupChunks: Array<Uint8Array | null> = [];
-              for (let idx = gStart; idx < gEnd; idx++) {
-                groupChunks.push(
-                  job.receivedSet.has(idx) ? await getBinaryP2PChunk(job.transferId, idx) : null
-                );
-              }
-              const recovered = recoverBinaryParityChunk(groupChunks, parityPacket);
-              if (recovered) {
-                const missingIdx = missingInGroup[0];
-                await putBinaryP2PChunk(job.transferId, missingIdx, recovered);
-                job.receivedSet.add(missingIdx);
-                pulledAny = true;
+            const parityRaw = await fetchHybridParityPacket(job.transferId, groupIdx);
+            if (parityRaw) {
+              // Decrypt authenticated parity packet (fall back to unencrypted only if hash-verified legacy packet)
+              const parityPacket =
+                (await decryptBinaryParityPacket(job.keyB64, groupIdx, parityRaw)) ||
+                (job.chunkHashes?.[missingInGroup[0]] ? parityRaw : null);
+              if (parityPacket) {
+                const groupChunks: Array<Uint8Array | null> = [];
+                for (let idx = gStart; idx < gEnd; idx++) {
+                  groupChunks.push(
+                    job.receivedSet.has(idx) ? await getBinaryP2PChunk(job.transferId, idx) : null
+                  );
+                }
+                const recovered = recoverBinaryParityChunk(groupChunks, parityPacket);
+                if (recovered) {
+                  const missingIdx = missingInGroup[0];
+                  let hashOk = true;
+                  if (job.chunkHashes && job.chunkHashes[missingIdx]) {
+                    const h = await sha256BytesHex(recovered);
+                    hashOk = h === job.chunkHashes[missingIdx];
+                  }
+                  if (hashOk) {
+                    await putBinaryP2PChunk(job.transferId, missingIdx, recovered);
+                    job.receivedSet.add(missingIdx);
+                    pulledAny = true;
+                  }
+                }
               }
             }
           }
@@ -1334,14 +1509,29 @@ export class ShushP2PFileEngine {
 
       await this.persistInboundBitmap(job);
 
+      const liveState = job.state as P2PTransferState;
       if (job.receivedSet.size >= job.totalChunks) {
         await this.finalizeInboundJob(job);
-      } else if (!pulledAny && !this.onlinePeers.has(job.peerRendezvousId)) {
-        job.state = 'waiting-peer';
-        job.speedBps = 0;
-        this.emitInbound(job);
-        if (this.myRendezvousId) {
-          void registerHybridWatchToken(job.transferId, job.peerRendezvousId, this.myRendezvousId);
+      } else if (!job.pausedByUser && liveState !== 'canceled' && liveState !== 'completed') {
+        if (pulledAny) {
+          // Sender may still be uploading remaining chunks to Blind Relay — continue polling shortly!
+          job.fallbackAttempts = 0;
+          this.scheduleStallFailover(job, 1200);
+        } else {
+          job.fallbackAttempts++;
+          if (!this.onlinePeers.has(job.peerRendezvousId)) {
+            job.state = 'waiting-peer';
+            job.speedBps = 0;
+            this.emitInbound(job);
+            if (this.myRendezvousId) {
+              void registerHybridWatchToken(job.transferId, job.peerRendezvousId, this.myRendezvousId);
+            }
+          }
+          // Bounded backoff retry in case sender is still seeding or P2P DataChannel stalled
+          if (job.fallbackAttempts <= 10) {
+            const backoffMs = Math.min(15_000, 1500 * Math.pow(1.4, job.fallbackAttempts - 1));
+            this.scheduleStallFailover(job, backoffMs);
+          }
         }
       }
     } finally {
@@ -1366,6 +1556,26 @@ export class ShushP2PFileEngine {
         job.completing = false;
         job.state = 'waiting-peer';
         this.emitInbound(job);
+        return;
+      }
+
+      const sizeMismatch = job.fileSizeBytes >= 0 && assembled.size !== job.fileSizeBytes;
+      let merkleMismatch = false;
+      if (!sizeMismatch && job.merkleRoot) {
+        const computedTree = await computeBlobMerkleTree(assembled, P2P_CHUNK_BYTES);
+        merkleMismatch = computedTree.rootHash !== job.merkleRoot;
+      }
+
+      // Cryptographic end-to-end size & Merkle Root verification before persisting to local vault
+      if (sizeMismatch || merkleMismatch) {
+        await clearBinaryP2PChunks(job.transferId);
+        await deleteTransferBitmapRecord(job.transferId);
+        job.receivedSet.clear();
+        job.completing = false;
+        job.state = 'failed';
+        job.speedBps = 0;
+        this.emitInbound(job);
+        this.onNotify?.(`Integrity check failed for "${job.fileName}". Tap to re-download.`);
         return;
       }
 

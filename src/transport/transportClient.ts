@@ -29,8 +29,10 @@ import {
   apiUrl,
   getRelayWsUrl,
   getShushAndroidBridge,
+  hasHttpRelayAvailable,
   isNativeCapacitorRuntime,
 } from '../config/relayEndpoint';
+import { registerHybridMeshAdapter } from './hybridFilePipeline';
 import { MqttMeshRelay, type MqttMeshState } from './mqttMeshRelay';
 import { assembleSwarmDataChunks, encodeSwarmParityChunks } from './swarmParity';
 
@@ -459,11 +461,13 @@ export function clearShushNotifications(tag?: string) {
 export async function checkIdentityAvailable(
   rendezvousId: string
 ): Promise<{ available: boolean; offline?: boolean }> {
-  if (isNativeCapacitorRuntime()) {
+  if (isNativeCapacitorRuntime() || !hasHttpRelayAvailable()) {
     return { available: true };
   }
+  const url = apiUrl(`/api/identity/check/${encodeURIComponent(rendezvousId)}`);
+  if (!url) return { available: true };
   try {
-    const res = await fetch(apiUrl(`/api/identity/check/${encodeURIComponent(rendezvousId)}`));
+    const res = await fetch(url);
     if (!res.ok) return { available: true, offline: true };
     const data = (await res.json()) as { available?: boolean };
     return { available: data.available !== false };
@@ -476,11 +480,13 @@ export async function claimUniqueIdentity(
   rendezvousId: string,
   publicKeyJwk: JsonWebKey
 ): Promise<{ ok: boolean; error?: string; offline?: boolean }> {
-  if (isNativeCapacitorRuntime()) {
+  if (isNativeCapacitorRuntime() || !hasHttpRelayAvailable()) {
     return { ok: true };
   }
+  const url = apiUrl('/api/identity/claim');
+  if (!url) return { ok: true };
   try {
-    const res = await fetch(apiUrl('/api/identity/claim'), {
+    const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rendezvousId, publicKeyJwk }),
@@ -525,7 +531,7 @@ export class ShushTransportClient {
   private wsState: TransportConnectionState = 'offline';
   private lastEmittedState: TransportConnectionState = 'offline';
   private deviceHasNetwork = detectDeviceOnline();
-  private useSameOriginWs = !isNativeCapacitorRuntime();
+  private useSameOriginWs = hasHttpRelayAvailable();
 
   private localBus: BroadcastChannel | null = null;
   private rendezvousId: string | null = null;
@@ -578,6 +584,18 @@ export class ShushTransportClient {
           void this.ensureDirectDataChannel(peerId);
         }
       },
+    });
+
+    registerHybridMeshAdapter({
+      isConnected: () => this.mesh.isConnected(),
+      publishChunk: (transferId, index, payload) =>
+        this.mesh.publishHybridChunk(transferId, index, payload),
+      fetchChunk: (transferId, index, timeoutMs) =>
+        this.mesh.fetchHybridChunk(transferId, index, timeoutMs),
+      publishParity: (transferId, groupIndex, payload) =>
+        this.mesh.publishHybridParity(transferId, groupIndex, payload),
+      fetchParity: (transferId, groupIndex, timeoutMs) =>
+        this.mesh.fetchHybridParity(transferId, groupIndex, timeoutMs),
     });
   }
 
@@ -699,7 +717,7 @@ export class ShushTransportClient {
     this.showActiveStatus = showActiveStatus;
     this.destroyed = false;
     this.deviceHasNetwork = detectDeviceOnline();
-    this.useSameOriginWs = true;
+    this.useSameOriginWs = hasHttpRelayAvailable();
 
     window.removeEventListener('online', this.onlineEventHandler);
     window.removeEventListener('offline', this.offlineEventHandler);
@@ -743,14 +761,44 @@ export class ShushTransportClient {
       this.mesh.watchPeers(Array.from(this.knownContactIds));
     }
 
-    // 2. When running on Web (same-origin server.ts), ALSO maintain the local /ws relay
+    // 2. When an HTTP/WS relay is configured (Web same-origin OR optional custom APK relay), connect /ws
     if (this.useSameOriginWs) {
       this.connectSameOriginWs();
     }
   }
 
+  public refreshRelayConfig() {
+    const nextWs = hasHttpRelayAvailable();
+    this.useSameOriginWs = nextWs;
+    if (!nextWs) {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      if (this.ws) {
+        try {
+          this.ws.onclose = null;
+          this.ws.onerror = null;
+          this.ws.close();
+        } catch {
+          // Ignore
+        }
+        this.ws = null;
+      }
+      const prev = this.connected;
+      this.wsState = 'offline';
+      this.reconcileConnectionState(prev);
+      return;
+    }
+    if (this.deviceHasNetwork && this.rendezvousId && !this.destroyed) {
+      this.reconnectDelay = 450;
+      this.connectSameOriginWs();
+    }
+  }
+
   private connectSameOriginWs() {
-    if (!this.useSameOriginWs || this.destroyed || !this.deviceHasNetwork || !this.rendezvousId) {
+    const wsUrl = getRelayWsUrl();
+    if (!this.useSameOriginWs || !wsUrl || this.destroyed || !this.deviceHasNetwork || !this.rendezvousId) {
       return;
     }
 
@@ -767,7 +815,6 @@ export class ShushTransportClient {
       return;
     }
 
-    const wsUrl = getRelayWsUrl();
     const wasConnected = this.connected;
     this.wsState = 'connecting';
     this.reconcileConnectionState(wasConnected);
@@ -1948,13 +1995,14 @@ export class ShushTransportClient {
       const verify0 = chunk0.sha256 ? await sha256Hex(chunk0.data) : '';
       if (chunk0.sha256 && verify0 !== chunk0.sha256) return null;
 
+      const meshNs = `${blobId}:mqtt`;
       const parts: string[] = new Array(totalChunks);
       parts[0] = chunk0.data;
-      await putChunkCheckpoint(blobId, 0, chunk0.data);
+      await putChunkCheckpoint(meshNs, 0, chunk0.data);
       onProgress?.(1 / totalChunks);
 
       for (let i = 1; i < totalChunks; i++) {
-        const cached = await getChunkCheckpoint(blobId, i);
+        const cached = await getChunkCheckpoint(meshNs, i);
         if (cached) {
           parts[i] = cached;
           onProgress?.((i + 1) / totalChunks);
@@ -1967,11 +2015,12 @@ export class ShushTransportClient {
           if (verify !== cJson.sha256) return null;
         }
         parts[i] = cJson.data;
-        await putChunkCheckpoint(blobId, i, cJson.data);
+        await putChunkCheckpoint(meshNs, i, cJson.data);
         onProgress?.((i + 1) / totalChunks);
       }
 
-      await clearChunkCheckpoints(blobId, totalChunks);
+      await clearChunkCheckpoints(meshNs, totalChunks);
+      await clearChunkCheckpoints(`${blobId}:http`, totalChunks);
       return {
         ciphertext: parts.join(''),
         iv,
@@ -1988,53 +2037,60 @@ export class ShushTransportClient {
     iv: string,
     mimeType: string
   ): Promise<{ ok: boolean; chunkCount: number }> {
-    if (ciphertext.length <= CHUNK_SIZE_CHARS) {
-      try {
-        const res = await fetch(apiUrl(`/api/blob/${encodeURIComponent(blobId)}`), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ciphertext, iv, mimeType }),
-        });
-        if (res.ok) return { ok: true, chunkCount: 1 };
-      } catch {
-        // Fall through to serverless mesh chunk upload
-      }
-    } else {
-      const encoded = encodeSwarmParityChunks(ciphertext, CHUNK_SIZE_CHARS);
-      const totalChunks = encoded.chunks.length;
-      try {
-        let httpOk = true;
-        const CONCURRENCY = 4;
-        for (let start = 0; start < totalChunks && httpOk; start += CONCURRENCY) {
-          const batch = Array.from(
-            { length: Math.min(CONCURRENCY, totalChunks - start) },
-            (_, offset) => start + offset
-          );
-          const results = await Promise.all(
-            batch.map(async (i) => {
-              const data = encoded.chunks[i];
-              const sha256 = await sha256Hex(data);
-              const res = await fetch(apiUrl(`/api/blob/${encodeURIComponent(blobId)}/chunk/${i}`), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  data,
-                  sha256,
-                  totalChunks,
-                  iv: i === 0 ? iv : undefined,
-                  mimeType,
-                }),
-              });
-              return res.ok;
-            })
-          );
-          if (results.some((ok) => !ok)) {
-            httpOk = false;
+    if (hasHttpRelayAvailable()) {
+      if (ciphertext.length <= CHUNK_SIZE_CHARS) {
+        const endpoint = apiUrl(`/api/blob/${encodeURIComponent(blobId)}`);
+        if (endpoint) {
+          try {
+            const res = await fetch(endpoint, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ciphertext, iv, mimeType }),
+            });
+            if (res.ok) return { ok: true, chunkCount: 1 };
+          } catch {
+            // Fall through to serverless mesh chunk upload
           }
         }
-        if (httpOk) return { ok: true, chunkCount: totalChunks };
-      } catch {
-        // Fall through to serverless mesh chunk upload
+      } else {
+        const encoded = encodeSwarmParityChunks(ciphertext, CHUNK_SIZE_CHARS);
+        const totalChunks = encoded.chunks.length;
+        try {
+          let httpOk = true;
+          const CONCURRENCY = 4;
+          for (let start = 0; start < totalChunks && httpOk; start += CONCURRENCY) {
+            const batch = Array.from(
+              { length: Math.min(CONCURRENCY, totalChunks - start) },
+              (_, offset) => start + offset
+            );
+            const results = await Promise.all(
+              batch.map(async (i) => {
+                const data = encoded.chunks[i];
+                const sha256 = await sha256Hex(data);
+                const endpoint = apiUrl(`/api/blob/${encodeURIComponent(blobId)}/chunk/${i}`);
+                if (!endpoint) return false;
+                const res = await fetch(endpoint, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    data,
+                    sha256,
+                    totalChunks,
+                    iv: i === 0 ? iv : undefined,
+                    mimeType,
+                  }),
+                });
+                return res.ok;
+              })
+            );
+            if (results.some((ok) => !ok)) {
+              httpOk = false;
+            }
+          }
+          if (httpOk) return { ok: true, chunkCount: totalChunks };
+        } catch {
+          // Fall through to serverless mesh chunk upload
+        }
       }
     }
 
@@ -2046,70 +2102,82 @@ export class ShushTransportClient {
     expectedChunks?: number,
     onProgress?: (ratio: number) => void
   ): Promise<{ ciphertext: string; iv: string; mimeType: string } | null> {
-    if (expectedChunks && expectedChunks > 1) {
-      try {
-        const metaRes = await fetch(apiUrl(`/api/blob/${encodeURIComponent(blobId)}/meta`));
-        if (metaRes.ok) {
-          const meta = (await metaRes.json()) as {
-            iv: string;
-            mimeType: string;
-            totalChunks: number;
-          };
-          const parts: Array<string | null> = new Array(meta.totalChunks).fill(null);
-          let completed = 0;
-          const CONCURRENCY = 4;
-          for (let start = 0; start < meta.totalChunks; start += CONCURRENCY) {
-            const batch = Array.from(
-              { length: Math.min(CONCURRENCY, meta.totalChunks - start) },
-              (_, offset) => start + offset
-            );
-            await Promise.all(
-              batch.map(async (i) => {
-                const cached = await getChunkCheckpoint(blobId, i);
-                if (cached) {
-                  parts[i] = cached;
-                  completed++;
-                  onProgress?.(completed / meta.totalChunks);
-                  return;
-                }
-                try {
-                  const cRes = await fetch(apiUrl(`/api/blob/${encodeURIComponent(blobId)}/chunk/${i}`));
-                  if (!cRes.ok) return;
-                  const cJson = (await cRes.json()) as { data: string; sha256: string };
-                  const verify = await sha256Hex(cJson.data);
-                  if (verify !== cJson.sha256) return;
-                  parts[i] = cJson.data;
-                  await putChunkCheckpoint(blobId, i, cJson.data);
-                  completed++;
-                  onProgress?.(completed / meta.totalChunks);
-                } catch {
-                  // Parity recovery can reconstruct single missing chunk per group
-                }
-              })
-            );
-          }
-          const assembled = assembleSwarmDataChunks(parts, meta.totalChunks);
-          if (assembled !== null) {
-            await clearChunkCheckpoints(blobId, meta.totalChunks);
-            return {
-              ciphertext: assembled,
-              iv: meta.iv,
-              mimeType: meta.mimeType,
-            };
+    if (hasHttpRelayAvailable()) {
+      if (expectedChunks && expectedChunks > 1) {
+        const metaUrl = apiUrl(`/api/blob/${encodeURIComponent(blobId)}/meta`);
+        if (metaUrl) {
+          try {
+            const metaRes = await fetch(metaUrl);
+            if (metaRes.ok) {
+              const meta = (await metaRes.json()) as {
+                iv: string;
+                mimeType: string;
+                totalChunks: number;
+              };
+              const httpNs = `${blobId}:http`;
+              const parts: Array<string | null> = new Array(meta.totalChunks).fill(null);
+              let completed = 0;
+              const CONCURRENCY = 4;
+              for (let start = 0; start < meta.totalChunks; start += CONCURRENCY) {
+                const batch = Array.from(
+                  { length: Math.min(CONCURRENCY, meta.totalChunks - start) },
+                  (_, offset) => start + offset
+                );
+                await Promise.all(
+                  batch.map(async (i) => {
+                    const cached = await getChunkCheckpoint(httpNs, i);
+                    if (cached) {
+                      parts[i] = cached;
+                      completed++;
+                      onProgress?.(completed / meta.totalChunks);
+                      return;
+                    }
+                    try {
+                      const chunkUrl = apiUrl(`/api/blob/${encodeURIComponent(blobId)}/chunk/${i}`);
+                      if (!chunkUrl) return;
+                      const cRes = await fetch(chunkUrl);
+                      if (!cRes.ok) return;
+                      const cJson = (await cRes.json()) as { data: string; sha256: string };
+                      const verify = await sha256Hex(cJson.data);
+                      if (verify !== cJson.sha256) return;
+                      parts[i] = cJson.data;
+                      await putChunkCheckpoint(httpNs, i, cJson.data);
+                      completed++;
+                      onProgress?.(completed / meta.totalChunks);
+                    } catch {
+                      // Parity recovery can reconstruct single missing chunk per group
+                    }
+                  })
+                );
+              }
+              const assembled = assembleSwarmDataChunks(parts, meta.totalChunks);
+              if (assembled !== null) {
+                await clearChunkCheckpoints(httpNs, meta.totalChunks);
+                await clearChunkCheckpoints(`${blobId}:mqtt`, meta.totalChunks);
+                return {
+                  ciphertext: assembled,
+                  iv: meta.iv,
+                  mimeType: meta.mimeType,
+                };
+              }
+            }
+          } catch {
+            // Fall through to mesh
           }
         }
-      } catch {
-        // Fall through to mesh
-      }
-    } else {
-      try {
-        const res = await fetch(apiUrl(`/api/blob/${encodeURIComponent(blobId)}`));
-        if (res.ok) {
-          onProgress?.(1);
-          return (await res.json()) as { ciphertext: string; iv: string; mimeType: string };
+      } else {
+        const singleUrl = apiUrl(`/api/blob/${encodeURIComponent(blobId)}`);
+        if (singleUrl) {
+          try {
+            const res = await fetch(singleUrl);
+            if (res.ok) {
+              onProgress?.(1);
+              return (await res.json()) as { ciphertext: string; iv: string; mimeType: string };
+            }
+          } catch {
+            // Fall through to mesh
+          }
         }
-      } catch {
-        // Fall through to mesh
       }
     }
 

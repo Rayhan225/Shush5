@@ -14,9 +14,23 @@ import {
   Copy,
   Check,
   ShieldCheck,
+  ExternalLink,
 } from 'lucide-react';
 import type { AttachmentData } from '../types/shush';
-import { extractVfsEntryBlob, getLocalMediaBlob, saveBlobToDevice } from '../storage/mediaStore';
+import {
+  classifyFileKind,
+  extractVfsEntryBlob,
+  getLocalMediaBlob,
+  inferMimeTypeFromName,
+  openBlobWithNativeViewer,
+  saveBlobToDevice,
+} from '../storage/mediaStore';
+import {
+  copyTextSafely,
+  getShushAndroidBridge,
+  hasHttpRelayAvailable,
+  isNativeCapacitorRuntime,
+} from '../config/relayEndpoint';
 import { useBackHandler } from '../utils/backNavigation';
 import { hapticTick } from '../transport/transportClient';
 
@@ -63,20 +77,30 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const [savingProgress, setSavingProgress] = useState<number | null>(null);
   const [copiedText, setCopiedText] = useState(false);
   const [sharingLink, setSharingLink] = useState(false);
+  const [openingNative, setOpeningNative] = useState(false);
   const [shareUrl, setShareUrl] = useState(attachment.shareLinkUrl || '');
 
   const isVirtualFolder = Boolean(attachment.vfsEntries && attachment.vfsEntries.length > 1);
+  const isAndroidRuntime = useMemo(
+    () =>
+      isNativeCapacitorRuntime() ||
+      (typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)),
+    []
+  );
+  const hasNativeViewerBridge = Boolean(
+    getShushAndroidBridge()?.beginNativeTempOpen &&
+      getShushAndroidBridge()?.finishNativeTempOpen
+  );
 
   useBackHandler(true, 100, onClose);
 
-  const mime = (attachment.mimeType || blob?.type || 'application/octet-stream').toLowerCase();
+  const mime = inferMimeTypeFromName(
+    attachment.fileName,
+    attachment.mimeType || blob?.type
+  ).toLowerCase();
   const kind = useMemo(() => {
-    if (mime.startsWith('image/')) return 'image';
-    if (mime.startsWith('video/')) return 'video';
-    if (mime.startsWith('audio/')) return 'audio';
-    if (mime === 'application/pdf' || /\.pdf$/i.test(attachment.fileName)) return 'pdf';
-    if (isPreviewableText(mime, attachment.fileName)) return 'text';
-    return 'binary';
+    const k = classifyFileKind(attachment.fileName, mime);
+    return k === 'archive' ? 'binary' : k;
   }, [mime, attachment.fileName]);
 
   useEffect(() => {
@@ -161,8 +185,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     if (sharingLink) return;
     hapticTick(10);
     if (shareUrl) {
-      await navigator.clipboard?.writeText(shareUrl).catch(() => {});
+      await copyTextSafely(shareUrl);
       onNotify('Zero-install encrypted link copied.');
+      return;
+    }
+    if (!hasHttpRelayAvailable()) {
+      onNotify('Web share links need a custom relay URL in Settings → Device & Storage.');
       return;
     }
     if (!onCreateShareLink) return;
@@ -171,7 +199,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
       const url = await onCreateShareLink();
       if (url) {
         setShareUrl(url);
-        await navigator.clipboard?.writeText(url).catch(() => {});
+        await copyTextSafely(url);
         onNotify('Encrypted web share link copied (key stays in #fragment).');
       } else {
         onNotify('Could not publish encrypted share link.');
@@ -181,14 +209,32 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     }
   };
 
+  const handleOpenInPhoneViewer = async () => {
+    if (!blob || openingNative) return;
+    hapticTick(10);
+    setOpeningNative(true);
+    try {
+      const opened = await openBlobWithNativeViewer(
+        blob,
+        attachment.fileName || 'shush-file',
+        mime
+      );
+      if (!opened) {
+        onNotify('No viewer app found for this file — tap Save to Device instead.');
+      }
+    } finally {
+      setOpeningNative(false);
+    }
+  };
+
   const handleCopyText = async () => {
     if (!textContent) return;
-    try {
-      await navigator.clipboard.writeText(textContent);
+    const ok = await copyTextSafely(textContent);
+    if (ok) {
       setCopiedText(true);
       hapticTick(8);
       setTimeout(() => setCopiedText(false), 1800);
-    } catch {
+    } else {
       onNotify('Could not copy preview text.');
     }
   };
@@ -294,12 +340,44 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             </div>
             <audio src={objectUrl} controls className="w-full" />
           </div>
-        ) : kind === 'pdf' ? (
+        ) : kind === 'pdf' && !isAndroidRuntime ? (
           <iframe
             src={objectUrl}
             title={attachment.fileName}
             className="w-full h-full max-w-4xl rounded-xl bg-white"
           />
+        ) : kind === 'pdf' ? (
+          <div className="w-full max-w-sm rounded-2xl bg-white/8 border border-white/12 p-6 text-center space-y-4">
+            <div className="w-16 h-16 rounded-2xl bg-rose-500/20 border border-rose-400/25 flex items-center justify-center text-rose-300 mx-auto">
+              <FileText className="w-8 h-8" />
+            </div>
+            <div className="space-y-1">
+              <div className="text-base font-semibold text-white break-all">{attachment.fileName}</div>
+              <div className="text-xs font-mono tabular-nums text-white/65">
+                PDF Document · {formatBytes(blob.size)}
+              </div>
+              {attachment.merkleRoot && (
+                <div className="text-[10.5px] font-mono text-emerald-300/85 truncate">
+                  Merkle Root: {attachment.merkleRoot.slice(0, 20)}…
+                </div>
+              )}
+            </div>
+            {hasNativeViewerBridge ? (
+              <button
+                type="button"
+                disabled={openingNative}
+                onClick={() => void handleOpenInPhoneViewer()}
+                className="w-full min-h-[44px] px-4 rounded-xl bg-white/14 hover:bg-white/20 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 active:scale-[0.98] transition-transform disabled:opacity-50"
+              >
+                <ExternalLink className="w-4 h-4 shrink-0" />
+                <span>{openingNative ? 'Opening…' : 'Open PDF on Phone'}</span>
+              </button>
+            ) : (
+              <p className="text-xs text-white/60 leading-relaxed">
+                Tap Save to Device below to open this PDF in your phone&apos;s viewer.
+              </p>
+            )}
+          </div>
         ) : kind === 'text' && textContent !== null ? (
           <div className="w-full h-full max-w-3xl rounded-2xl bg-white/6 border border-white/10 flex flex-col overflow-hidden">
             {textTruncated && (
@@ -361,11 +439,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         ) : (
           <div className="w-full max-w-sm rounded-2xl bg-white/8 border border-white/12 p-6 text-center space-y-4">
             <div className="w-16 h-16 rounded-2xl bg-white/12 flex items-center justify-center text-white mx-auto">
-              {ext === 'ZIP' || ext === 'RAR' || ext === '7Z' || ext === 'TAR' || ext === 'GZ' ? (
+              {ext === 'ZIP' || ext === 'RAR' || ext === '7Z' || ext === 'TAR' || ext === 'GZ' || ext === 'TGZ' ? (
                 <FileArchive className="w-8 h-8" />
-              ) : mime.startsWith('video/') ? (
+              ) : classifyFileKind(attachment.fileName, mime) === 'video' ? (
                 <Film className="w-8 h-8" />
-              ) : mime.startsWith('image/') ? (
+              ) : classifyFileKind(attachment.fileName, mime) === 'image' ? (
                 <ImageIcon className="w-8 h-8" />
               ) : (
                 <FileText className="w-8 h-8" />
@@ -385,8 +463,19 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             </div>
             <p className="text-xs text-white/55 leading-relaxed flex items-center justify-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span>Stored privately in Shush. Save to Device to open in another app.</span>
+              <span>Stored privately in Shush. Open with a phone app or save to Downloads.</span>
             </p>
+            {hasNativeViewerBridge && (
+              <button
+                type="button"
+                disabled={openingNative}
+                onClick={() => void handleOpenInPhoneViewer()}
+                className="w-full min-h-[42px] px-4 rounded-xl bg-white/14 hover:bg-white/20 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 active:scale-[0.98] transition-transform disabled:opacity-50"
+              >
+                <ExternalLink className="w-4 h-4 shrink-0" />
+                <span>{openingNative ? 'Opening…' : 'Open with Phone App'}</span>
+              </button>
+            )}
           </div>
         )}
       </div>

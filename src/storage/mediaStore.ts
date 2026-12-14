@@ -86,6 +86,112 @@ export function revokeAllMediaObjectUrls(): void {
   activeObjectUrls.clear();
 }
 
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  jpe: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  svg: 'image/svg+xml',
+  avif: 'image/avif',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  ico: 'image/x-icon',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  mov: 'video/quicktime',
+  webm: 'video/webm',
+  mkv: 'video/x-matroska',
+  avi: 'video/x-msvideo',
+  '3gp': 'video/3gpp',
+  ogv: 'video/ogg',
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  opus: 'audio/opus',
+  flac: 'audio/flac',
+  weba: 'audio/webm',
+  pdf: 'application/pdf',
+  json: 'application/json',
+  xml: 'application/xml',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  csv: 'text/csv',
+  log: 'text/plain',
+  js: 'text/javascript',
+  mjs: 'text/javascript',
+  ts: 'text/typescript',
+  tsx: 'text/typescript',
+  jsx: 'text/javascript',
+  py: 'text/x-python',
+  java: 'text/x-java-source',
+  kt: 'text/x-kotlin',
+  html: 'text/html',
+  htm: 'text/html',
+  css: 'text/css',
+  yaml: 'text/yaml',
+  yml: 'text/yaml',
+  ini: 'text/plain',
+  env: 'text/plain',
+  sh: 'text/x-shellscript',
+  sql: 'application/sql',
+  zip: 'application/zip',
+  rar: 'application/vnd.rar',
+  '7z': 'application/x-7z-compressed',
+  tar: 'application/x-tar',
+  gz: 'application/gzip',
+};
+
+export type ShushFileKind = 'image' | 'video' | 'audio' | 'pdf' | 'text' | 'archive' | 'binary';
+
+export function inferMimeTypeFromName(fileName: string, declaredMime?: string): string {
+  const cleanDeclared = (declaredMime || '').trim().toLowerCase();
+  if (cleanDeclared && cleanDeclared !== 'application/octet-stream' && cleanDeclared !== 'binary/octet-stream') {
+    return declaredMime!.trim();
+  }
+  const cleanName = (fileName || '').trim().toLowerCase();
+  const dotIdx = cleanName.lastIndexOf('.');
+  if (dotIdx >= 0 && dotIdx < cleanName.length - 1) {
+    const ext = cleanName.slice(dotIdx + 1);
+    if (EXTENSION_MIME_MAP[ext]) return EXTENSION_MIME_MAP[ext];
+  }
+  return cleanDeclared || 'application/octet-stream';
+}
+
+export function classifyFileKind(fileName: string, declaredMime?: string): ShushFileKind {
+  const mime = inferMimeTypeFromName(fileName, declaredMime).toLowerCase();
+  if (mime.startsWith('image/')) return 'image';
+  if (mime.startsWith('video/')) return 'video';
+  if (mime.startsWith('audio/')) return 'audio';
+  if (mime === 'application/pdf' || /\.pdf$/i.test(fileName)) return 'pdf';
+  if (
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    mime === 'application/xml' ||
+    mime === 'application/sql' ||
+    /\.(txt|md|json|csv|log|js|mjs|ts|tsx|jsx|py|java|kt|html|htm|css|xml|yaml|yml|ini|env|sh|sql)$/i.test(
+      fileName
+    )
+  ) {
+    return 'text';
+  }
+  if (
+    mime === 'application/zip' ||
+    mime === 'application/x-7z-compressed' ||
+    mime === 'application/x-tar' ||
+    mime === 'application/gzip' ||
+    mime === 'application/vnd.rar' ||
+    /\.(zip|rar|7z|tar|gz|tgz)$/i.test(fileName)
+  ) {
+    return 'archive';
+  }
+  return 'binary';
+}
+
 export function dataUrlToBlob(dataUrl: string): Blob {
   const commaIdx = dataUrl.indexOf(',');
   if (commaIdx < 0) {
@@ -96,14 +202,22 @@ export function dataUrlToBlob(dataUrl: string): Blob {
   const isBase64 = meta.includes(';base64');
   const raw = dataUrl.slice(commaIdx + 1);
   if (!isBase64) {
-    return new Blob([new TextEncoder().encode(decodeURIComponent(raw))], { type: mime });
+    try {
+      return new Blob([new TextEncoder().encode(decodeURIComponent(raw))], { type: mime });
+    } catch {
+      return new Blob([new TextEncoder().encode(raw)], { type: mime });
+    }
   }
-  const bin = atob(raw);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    bytes[i] = bin.charCodeAt(i);
+  try {
+    const bin = atob(raw);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return new Blob([], { type: mime });
   }
-  return new Blob([bytes], { type: mime });
 }
 
 export async function putLocalMediaRecord(id: string, value: string): Promise<void> {
@@ -440,7 +554,8 @@ export async function clearBinaryP2PChunks(transferId: string): Promise<void> {
 export interface PersistedTransferBitmapRecord {
   transferId: string;
   totalChunks: number;
-  verifiedBitmap: number[]; // Compact bitmask words or 0/1 array
+  verifiedBitmap?: number[]; // Legacy 0/1 array (avoided on multi-GB files)
+  verifiedRanges?: Array<[number, number]>; // Compact interval bitmap for O(ranges) multi-GB resume
   merkleRoot?: string;
   activeTier?: string;
   updatedAt: number;
@@ -887,12 +1002,67 @@ export async function saveBlobToDevice(
   }
 }
 
-export function triggerDeviceDownload(dataUrlOrBlobUrl: string, fileName: string) {
+/**
+ * Inside the Shush Android APK, streams any Blob into app cache in 192 KB slices and
+ * opens it natively via FileProvider + Intent.ACTION_VIEW (fixing WebView blank white PDFs
+ * and letting users view DOCX/XLSX/ZIP/APK files without cluttering Downloads).
+ */
+export async function openBlobWithNativeViewer(
+  blob: Blob,
+  fileName: string,
+  mimeType?: string,
+  onProgress?: (ratio: number) => void
+): Promise<boolean> {
+  const bridge = getShushAndroidBridge();
+  if (
+    !bridge?.beginNativeTempOpen ||
+    !bridge?.appendNativeTempChunk ||
+    !bridge?.finishNativeTempOpen
+  ) {
+    return false;
+  }
+  const resolvedMime = inferMimeTypeFromName(fileName, mimeType || blob.type);
+  const openId = `open_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    const started = bridge.beginNativeTempOpen(openId, fileName, resolvedMime);
+    if (!started) return false;
+    const CHUNK_BYTES = 192 * 1024;
+    const total = Math.max(1, blob.size);
+    let offset = 0;
+    while (offset < blob.size) {
+      const slice = blob.slice(offset, Math.min(blob.size, offset + CHUNK_BYTES));
+      const buf = await slice.arrayBuffer();
+      const ok = bridge.appendNativeTempChunk(openId, uint8ToBase64(new Uint8Array(buf)));
+      if (!ok) {
+        bridge.abortNativeTempOpen?.(openId);
+        return false;
+      }
+      offset += buf.byteLength;
+      onProgress?.(Math.min(1, offset / total));
+      if (offset % (CHUNK_BYTES * 8) === 0) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+    const launched = bridge.finishNativeTempOpen(openId, resolvedMime);
+    onProgress?.(1);
+    return launched;
+  } catch {
+    bridge.abortNativeTempOpen?.(openId);
+    return false;
+  }
+}
+
+export async function triggerDeviceDownload(
+  dataUrlOrBlobUrl: string,
+  fileName: string
+): Promise<boolean> {
   if (dataUrlOrBlobUrl.startsWith('blob:')) {
-    void fetch(dataUrlOrBlobUrl)
-      .then((r) => r.blob())
-      .then((blob) => saveBlobToDevice(blob, fileName))
-      .catch(() => {
+    try {
+      const res = await fetch(dataUrlOrBlobUrl);
+      const blob = await res.blob();
+      return await saveBlobToDevice(blob, fileName);
+    } catch {
+      try {
         const a = document.createElement('a');
         a.href = dataUrlOrBlobUrl;
         a.download = fileName;
@@ -900,19 +1070,26 @@ export function triggerDeviceDownload(dataUrlOrBlobUrl: string, fileName: string
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
-      });
-    return;
+        return true;
+      } catch {
+        return false;
+      }
+    }
   }
   if (dataUrlOrBlobUrl.startsWith('data:')) {
     const blob = dataUrlToBlob(dataUrlOrBlobUrl);
-    void saveBlobToDevice(blob, fileName);
-    return;
+    return await saveBlobToDevice(blob, fileName);
   }
-  const a = document.createElement('a');
-  a.href = dataUrlOrBlobUrl;
-  a.download = fileName;
-  a.rel = 'noopener noreferrer';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  try {
+    const a = document.createElement('a');
+    a.href = dataUrlOrBlobUrl;
+    a.download = fileName;
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return true;
+  } catch {
+    return false;
+  }
 }

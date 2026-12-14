@@ -16,6 +16,7 @@ const textDecoder = new TextDecoder();
 
 export const MQTT_MESH_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
 ] as const;
 
 export type MqttMeshState = 'connected' | 'connecting' | 'offline';
@@ -234,6 +235,16 @@ export function topicBlobChunk(blobId: string, index: number): string {
   return `${TOPIC_PREFIX}/blob/${safeId}/${index}`;
 }
 
+export function topicHybridChunk(transferId: string, index: number): string {
+  const safeId = transferId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  return `${TOPIC_PREFIX}/hfc/${safeId}/${index}`;
+}
+
+export function topicHybridParity(transferId: string, groupIndex: number): string {
+  const safeId = transferId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  return `${TOPIC_PREFIX}/hfp/${safeId}/${groupIndex}`;
+}
+
 // ── MqttMeshRelay Class ───────────────────────────────────────────────────────
 
 export class MqttMeshRelay {
@@ -248,7 +259,9 @@ export class MqttMeshRelay {
   private subscribedTopics = new Set<string>();
   private pendingSyncResolvers = new Map<string, Array<(data: Record<string, unknown> | null) => void>>();
   private pendingBlobResolvers = new Map<string, Array<(data: Record<string, unknown> | null) => void>>();
+  private pendingHybridResolvers = new Map<string, Array<(data: Record<string, unknown> | null) => void>>();
   private clearedQueueTopics = new Set<string>();
+  private consecutivePrimaryFailures = 0;
 
   private state: MqttMeshState = 'offline';
   private activeBrokerUrl: string | undefined;
@@ -553,6 +566,148 @@ export class MqttMeshRelay {
     });
   }
 
+  public publishHybridChunk(
+    transferId: string,
+    index: number,
+    payload: Record<string, unknown>
+  ): boolean {
+    if (!this.isConnected() || !this.ws || !transferId) return false;
+    try {
+      this.ws.send(buildPublishPacket(topicHybridChunk(transferId, index), JSON.stringify(payload), true));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public clearHybridChunk(transferId: string, index: number): void {
+    if (!this.isConnected() || !this.ws || !transferId) return;
+    try {
+      this.ws.send(buildPublishPacket(topicHybridChunk(transferId, index), '', true));
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  public fetchHybridChunk(
+    transferId: string,
+    index: number,
+    timeoutMs = 7000
+  ): Promise<Record<string, unknown> | null> {
+    if (!this.isConnected() || !this.ws || !transferId) {
+      return Promise.resolve(null);
+    }
+
+    return new Promise((resolve) => {
+      const safeId = transferId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+      const key = `c:${safeId}:${index}`;
+      const chunkTopic = topicHybridChunk(transferId, index);
+      let settled = false;
+
+      const finish = (data: Record<string, unknown> | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const list = this.pendingHybridResolvers.get(key);
+        if (list) {
+          const next = list.filter((fn) => fn !== finish);
+          if (next.length === 0) this.pendingHybridResolvers.delete(key);
+          else this.pendingHybridResolvers.set(key, next);
+        }
+        try {
+          if (this.isConnected() && this.ws) {
+            this.ws.send(buildUnsubscribePacket(this.nextPacketId(), [chunkTopic]));
+            this.subscribedTopics.delete(chunkTopic);
+            if (data) {
+              this.clearHybridChunk(transferId, index);
+            }
+          }
+        } catch {
+          // Ignore
+        }
+        resolve(data);
+      };
+
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      const existing = this.pendingHybridResolvers.get(key) || [];
+      existing.push(finish);
+      this.pendingHybridResolvers.set(key, existing);
+
+      this.subscribeTopics([chunkTopic]);
+    });
+  }
+
+  public publishHybridParity(
+    transferId: string,
+    groupIndex: number,
+    payload: Record<string, unknown>
+  ): boolean {
+    if (!this.isConnected() || !this.ws || !transferId) return false;
+    try {
+      this.ws.send(buildPublishPacket(topicHybridParity(transferId, groupIndex), JSON.stringify(payload), true));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public clearHybridParity(transferId: string, groupIndex: number): void {
+    if (!this.isConnected() || !this.ws || !transferId) return;
+    try {
+      this.ws.send(buildPublishPacket(topicHybridParity(transferId, groupIndex), '', true));
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  public fetchHybridParity(
+    transferId: string,
+    groupIndex: number,
+    timeoutMs = 5000
+  ): Promise<Record<string, unknown> | null> {
+    if (!this.isConnected() || !this.ws || !transferId) {
+      return Promise.resolve(null);
+    }
+
+    return new Promise((resolve) => {
+      const safeId = transferId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+      const key = `p:${safeId}:${groupIndex}`;
+      const parityTopic = topicHybridParity(transferId, groupIndex);
+      let settled = false;
+
+      const finish = (data: Record<string, unknown> | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const list = this.pendingHybridResolvers.get(key);
+        if (list) {
+          const next = list.filter((fn) => fn !== finish);
+          if (next.length === 0) this.pendingHybridResolvers.delete(key);
+          else this.pendingHybridResolvers.set(key, next);
+        }
+        try {
+          if (this.isConnected() && this.ws) {
+            this.ws.send(buildUnsubscribePacket(this.nextPacketId(), [parityTopic]));
+            this.subscribedTopics.delete(parityTopic);
+            if (data) {
+              this.clearHybridParity(transferId, groupIndex);
+            }
+          }
+        } catch {
+          // Ignore
+        }
+        resolve(data);
+      };
+
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      const existing = this.pendingHybridResolvers.get(key) || [];
+      existing.push(finish);
+      this.pendingHybridResolvers.set(key, existing);
+
+      this.subscribeTopics([parityTopic]);
+    });
+  }
+
   public destroy(): void {
     this.destroyed = true;
     this.clearTimers();
@@ -649,12 +804,19 @@ export class MqttMeshRelay {
 
     let winnerPicked = false;
     let failedCount = 0;
-    const totalBrokers = MQTT_MESH_BROKERS.length;
+    // Deterministic primary broker (EMQX) keeps all APKs on the exact same mesh;
+    // fall back to backup (HiveMQ) only after consecutive primary failures so peers never split-brain normally.
+    const candidates: string[] =
+      this.consecutivePrimaryFailures >= 2
+        ? [...MQTT_MESH_BROKERS]
+        : [MQTT_MESH_BROKERS[0]];
+    const totalBrokers = candidates.length;
 
     const onAttemptFailed = () => {
       if (winnerPicked || this.destroyed || this.pausedForOffline) return;
       failedCount++;
       if (failedCount >= totalBrokers) {
+        this.consecutivePrimaryFailures++;
         this.clearTimers();
         this.scheduleReconnect();
       }
@@ -663,11 +825,12 @@ export class MqttMeshRelay {
     // Guard against hanging half-open TCP connections on flaky mobile networks
     this.connectTimeoutTimer = setTimeout(() => {
       if (winnerPicked || this.destroyed || this.pausedForOffline) return;
+      this.consecutivePrimaryFailures++;
       this.closeRaceSockets();
       this.scheduleReconnect();
     }, 4500);
 
-    for (const brokerUrl of MQTT_MESH_BROKERS) {
+    for (const brokerUrl of candidates) {
       let sockFailed = false;
       const markSockFailed = () => {
         if (sockFailed) return;
@@ -747,6 +910,9 @@ export class MqttMeshRelay {
     this.ws = sock;
     this.decoder = decoder;
     this.retryAttempt = 0;
+    if (brokerUrl === MQTT_MESH_BROKERS[0]) {
+      this.consecutivePrimaryFailures = 0;
+    }
 
     sock.onmessage = (event) => {
       if (this.ws !== sock || this.destroyed) return;
@@ -914,6 +1080,38 @@ export class MqttMeshRelay {
       if (slashIdx > 0) {
         const blobKey = `${rest.slice(0, slashIdx)}:${rest.slice(slashIdx + 1)}`;
         const resolvers = this.pendingBlobResolvers.get(blobKey);
+        if (resolvers && resolvers.length > 0) {
+          this.clearQueueSlot(topic);
+          for (const fn of [...resolvers]) fn(data);
+        }
+      }
+      return;
+    }
+
+    // Hybrid P2P fallback file chunk: shush/v2/hfc/<transferId>/<index>
+    const hfcPrefix = `${TOPIC_PREFIX}/hfc/`;
+    if (topic.startsWith(hfcPrefix)) {
+      const rest = topic.slice(hfcPrefix.length);
+      const slashIdx = rest.lastIndexOf('/');
+      if (slashIdx > 0) {
+        const key = `c:${rest.slice(0, slashIdx)}:${rest.slice(slashIdx + 1)}`;
+        const resolvers = this.pendingHybridResolvers.get(key);
+        if (resolvers && resolvers.length > 0) {
+          this.clearQueueSlot(topic);
+          for (const fn of [...resolvers]) fn(data);
+        }
+      }
+      return;
+    }
+
+    // Hybrid P2P fallback parity block: shush/v2/hfp/<transferId>/<groupIndex>
+    const hfpPrefix = `${TOPIC_PREFIX}/hfp/`;
+    if (topic.startsWith(hfpPrefix)) {
+      const rest = topic.slice(hfpPrefix.length);
+      const slashIdx = rest.lastIndexOf('/');
+      if (slashIdx > 0) {
+        const key = `p:${rest.slice(0, slashIdx)}:${rest.slice(slashIdx + 1)}`;
+        const resolvers = this.pendingHybridResolvers.get(key);
         if (resolvers && resolvers.length > 0) {
           this.clearQueueSlot(topic);
           for (const fn of [...resolvers]) fn(data);

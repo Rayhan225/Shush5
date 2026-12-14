@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import type { CallRecord, Contact, UserIdentity } from '../types/shush';
 import { getContactDisplayName } from '../data/seedData';
-import { getPublicShareOrigin } from '../config/relayEndpoint';
+import { copyTextSafely, getPublicShareOrigin } from '../config/relayEndpoint';
 import { useBackHandler } from '../utils/backNavigation';
 import { hapticTick } from '../transport/transportClient';
 import { ShushPhoneIcon, ShushVideoIcon } from './ShushIcons';
@@ -332,13 +332,13 @@ export const CallsTab: React.FC<CallsTabProps> = ({
   )}&mode=${linkMode}`;
 
   const handleCopyCallLink = async () => {
-    try {
-      await navigator.clipboard.writeText(shareableCallUrl);
+    const ok = await copyTextSafely(shareableCallUrl);
+    if (ok) {
       setCopiedLink(true);
       hapticTick(10);
       onNotify('Call link copied to clipboard.');
       setTimeout(() => setCopiedLink(false), 2000);
-    } catch {
+    } else {
       onNotify('Copy failed — share the link directly.');
     }
   };

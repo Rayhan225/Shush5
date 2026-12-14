@@ -118,9 +118,11 @@ import {
   translateText,
 } from '../utils/translator';
 import {
+  classifyFileKind,
   extractRealWaveform,
   formatDuration,
   getLocalMediaRecord,
+  inferMimeTypeFromName,
   prepareLightAndHdImage,
   putLocalMediaRecord,
   readFileAsDataUrl,
@@ -594,7 +596,11 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   useBackHandler(Boolean(pendingComposerFiles), 102, () => {
     setPendingComposerFiles(null);
   });
-  useBackHandler(Boolean(lightboxMsg), 100, () => {
+  useBackHandler(Boolean(lightboxMsg), 97, () => {
+    const target = lightboxMsg;
+    if (target?.viewOnce) {
+      onMarkViewOnceOpened(contact.id, target.id);
+    }
     setLightboxMsg(null);
   });
   useBackHandler(Boolean(emojiPickerTarget), 96, () => {
@@ -602,9 +608,6 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   });
   useBackHandler(Boolean(activeLinkUrl), 95, () => {
     setActiveLinkUrl(null);
-  });
-  useBackHandler(Boolean(sharedMediaTab), 94, () => {
-    setSharedMediaTab(null);
   });
   useBackHandler(appearanceOpen, 93, () => {
     setAppearanceOpen(false);
@@ -626,9 +629,6 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   });
   useBackHandler(locationShareOpen, 92, () => {
     setLocationShareOpen(false);
-  });
-  useBackHandler(pollCreatorOpen, 92, () => {
-    setPollCreatorOpen(false);
   });
   useBackHandler(videoNoteOpen, 96, () => {
     setVideoNoteOpen(false);
@@ -654,9 +654,6 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   useBackHandler(sketchOpen, 82, () => {
     setSketchOpen(false);
     onSketchClose(contact.id);
-  });
-  useBackHandler(watchOpen, 82, () => {
-    setWatchOpen(false);
   });
   useBackHandler(infoOpen, 80, () => {
     setInfoOpen(false);
@@ -798,16 +795,31 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
     prevMsgCountRef.current = messages.length;
   }, [messages.length, contact.id]);
 
-  // Hydrate HD photos, voice audio & circular video notes stored in IndexedDB
+  // Hydrate HD photos, previewable images/videos, voice audio & circular video notes stored in IndexedDB
+  // (Skip eager ObjectURL allocation for large binary/archive files until opened in FilePreviewModal)
   useEffect(() => {
     let active = true;
     for (const m of messages) {
-      const mediaId =
-        m.attachment?.localMediaId || m.voiceNote?.mediaLocalId || m.videoNote?.localMediaId;
+      let mediaId: string | undefined;
+      if (m.voiceNote?.mediaLocalId) {
+        mediaId = m.voiceNote.mediaLocalId;
+      } else if (m.videoNote?.localMediaId) {
+        mediaId = m.videoNote.localMediaId;
+      } else if (m.attachment?.localMediaId) {
+        if (m.type === 'image' || m.type === 'sticker' || m.type === 'sketch') {
+          mediaId = m.attachment.localMediaId;
+        } else if (m.type === 'file') {
+          const kind = classifyFileKind(m.attachment.fileName, m.attachment.mimeType);
+          if (kind === 'video' || kind === 'image') {
+            mediaId = m.attachment.localMediaId;
+          }
+        }
+      }
       if (mediaId && !resolvedMedia[mediaId]) {
-        void getLocalMediaRecord(mediaId).then((val) => {
+        const targetId = mediaId;
+        void getLocalMediaRecord(targetId).then((val) => {
           if (active && val) {
-            setResolvedMedia((prev) => (prev[mediaId] ? prev : { ...prev, [mediaId]: val }));
+            setResolvedMedia((prev) => (prev[targetId] ? prev : { ...prev, [targetId]: val }));
           }
         });
       }
@@ -1444,11 +1456,13 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
     setPendingComposerFiles(null);
     const albumGroupId = items.length > 1 ? `alb-${Date.now()}` : undefined;
     for (const item of items) {
-      if (item.file.type.startsWith('video/')) {
+      const kind = classifyFileKind(item.file.name, item.file.type);
+      const resolvedMime = inferMimeTypeFromName(item.file.name, item.file.type);
+      if (kind !== 'image') {
         onSendFile(contact.id, {
-          fileName: item.file.name || `video_${Date.now()}.mp4`,
+          fileName: item.file.name || (kind === 'video' ? `video_${Date.now()}.mp4` : `file_${Date.now()}.bin`),
           fileSizeBytes: item.file.size,
-          mimeType: item.file.type || 'video/mp4',
+          mimeType: resolvedMime,
           file: item.file,
         });
       } else {
@@ -1462,7 +1476,13 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
             albumGroupId,
           });
         } catch {
-          onNotify('Could not process one of the selected photos.');
+          // Graceful fallback for oversized/HEIC/SVG/non-canvas-decodable images: send losslessly via Hybrid P2P engine
+          onSendFile(contact.id, {
+            fileName: item.file.name || `photo_${Date.now()}.bin`,
+            fileSizeBytes: item.file.size,
+            mimeType: resolvedMime,
+            file: item.file,
+          });
         }
       }
     }
@@ -1482,7 +1502,7 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
       onSendFile(contact.id, {
         fileName: file.name,
         fileSizeBytes: file.size,
-        mimeType: file.type || 'application/octet-stream',
+        mimeType: inferMimeTypeFromName(file.name, file.type),
         file,
       });
     }
@@ -1501,7 +1521,7 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         onSendFile(contact.id, {
           fileName: file.name,
           fileSizeBytes: file.size,
-          mimeType: file.type || 'application/octet-stream',
+          mimeType: inferMimeTypeFromName(file.name, file.type),
           file,
         });
       }
@@ -1513,12 +1533,12 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
     setDragOverFiles(false);
     const files = Array.from(e.dataTransfer?.files || []);
     if (files.length === 0) return;
-    const mediaFiles = files.filter(
-      (f) => f.type.startsWith('image/') || f.type.startsWith('video/')
-    );
-    const otherFiles = files.filter(
-      (f) => !f.type.startsWith('image/') && !f.type.startsWith('video/')
-    );
+    const isVisualMedia = (f: File) => {
+      const k = classifyFileKind(f.name, f.type);
+      return k === 'image' || k === 'video';
+    };
+    const mediaFiles = files.filter(isVisualMedia);
+    const otherFiles = files.filter((f) => !isVisualMedia(f));
     if (mediaFiles.length > 0) {
       setPendingComposerFiles(mediaFiles);
     }
@@ -1526,7 +1546,7 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
       onSendFile(contact.id, {
         fileName: f.name,
         fileSizeBytes: f.size,
-        mimeType: f.type || 'application/octet-stream',
+        mimeType: inferMimeTypeFromName(f.name, f.type),
         file: f,
       });
     }
@@ -1558,12 +1578,17 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         setPreviewFileMsgId(msg.id);
         return;
       }
-      if ((att?.transferMode === 'p2p' || att?.transferMode === 'hybrid') && att.transferId) {
-        if (att.transferState === 'completed') {
-          onNotify('Local copy was removed from this device.');
-          return;
-        }
-        if (att.transferState === 'paused' || att.transferState === 'failed' || att.transferState === 'waiting-peer') {
+      if (
+        (att?.transferMode === 'p2p' || att?.transferMode === 'hybrid') &&
+        att.transferId &&
+        att.transferState !== 'completed'
+      ) {
+        if (
+          att.transferState === 'paused' ||
+          att.transferState === 'failed' ||
+          att.transferState === 'waiting-peer' ||
+          att.transferState === 'connecting'
+        ) {
           hapticTick(8);
           onResumeP2PTransfer(att.transferId);
         }
@@ -1638,9 +1663,12 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                   ? m.location?.label || 'Shared location'
                   : m.type === 'contact-card'
                     ? m.contactCard?.displayName || 'Contact'
-                    : m.attachment?.mimeType?.startsWith('video/')
-                      ? 'Video'
-                      : m.text || m.attachment?.fileName || 'Attachment';
+                      : classifyFileKind(
+                            m.attachment?.fileName || '',
+                            m.attachment?.mimeType
+                          ) === 'video'
+                        ? 'Video'
+                        : m.text || m.attachment?.fileName || 'Attachment';
       setReplyTo({
         messageId: m.id,
         senderName: m.sender === 'me' ? 'You' : contact.displayName,
@@ -2194,7 +2222,8 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
             const isPinned = (contact.pinnedMessageIds || []).includes(msg.id);
             const isHighlighted = highlightedMsgId === msg.id;
             const isVideoFile =
-              msg.type === 'file' && Boolean(msg.attachment?.mimeType?.toLowerCase().startsWith('video/'));
+              msg.type === 'file' &&
+              classifyFileKind(msg.attachment?.fileName || '', msg.attachment?.mimeType) === 'video';
             const isFramelessMedia =
               !isPinned &&
               !msg.replyTo &&
@@ -3743,7 +3772,11 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
               <button
                 type="button"
                 onPointerDown={(e) => {
-                  e.currentTarget.setPointerCapture(e.pointerId);
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch {
+                    // Ignore multi-touch / stale pointer capture error
+                  }
                   micHoldRef.current = {
                     startX: e.clientX,
                     startY: e.clientY,
@@ -4182,8 +4215,9 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
               if (target) requestMediaDownload(target, 'hd-photo');
             }}
             onSaveToDevice={(item) => {
-              triggerDeviceDownload(item.src, item.fileName || 'shush_photo.jpg');
-              onNotify('Saved to device.');
+              void triggerDeviceDownload(item.src, item.fileName || 'shush_photo.jpg').then((ok) => {
+                onNotify(ok ? 'Saved to device.' : 'Could not save photo.');
+              });
             }}
             onClose={() => setLightboxMsg(null)}
           />

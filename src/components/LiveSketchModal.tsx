@@ -204,7 +204,11 @@ export const LiveSketchModal: React.FC<LiveSketchModalProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore stale / multi-touch pointer capture error
+    }
     drawingRef.current = true;
     const pt = getNormalizedPoint(e);
     const stroke: SketchStroke = {

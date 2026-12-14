@@ -307,6 +307,7 @@ export interface RelayMediaBridgeOptions {
   isSpeakerOn: () => boolean;
   getQualityPreset: () => CallQualityPreset;
   getWsBufferedAmount: () => number;
+  isWsRelayOpen?: () => boolean;
   onSendBinaryFrame: (packet: Uint8Array) => boolean;
   onSendFrame: (frame: RelayMediaFramePayload) => void;
   onRemoteVideoStream: (stream: MediaStream) => void;
@@ -616,6 +617,12 @@ export class RelayMediaBridge {
   private getAdaptiveVideoParams(): { intervalMs: number; maxDim: number; quality: number } {
     const preset = this.opts.getQualityPreset();
     const buffered = this.opts.getWsBufferedAmount();
+
+    // When WS relay is closed (MQTT JSON fallback in standalone APKs), cap video bandwidth gently
+    // so public MQTT brokers don't rate-limit or drop voice packets.
+    if (this.opts.isWsRelayOpen && !this.opts.isWsRelayOpen()) {
+      return { intervalMs: 240, maxDim: 280, quality: 0.48 };
+    }
 
     // Dynamic backpressure: protect voice clarity when socket queue grows
     if (buffered > 160_000) {

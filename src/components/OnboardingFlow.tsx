@@ -27,7 +27,7 @@ import {
   decryptContactSyncBlob,
   deriveSyncKeyFromMnemonic,
 } from '../crypto/vault';
-import { createAvatarDataUrl } from '../storage/mediaStore';
+import { createAvatarDataUrl, saveBlobToDevice } from '../storage/mediaStore';
 import { DEFAULT_SETTINGS, normalizeSettings } from '../data/seedData';
 import type { Contact, LockMode, UserIdentity, VaultData } from '../types/shush';
 import { hapticTick, transportClient, claimUniqueIdentity } from '../transport/transportClient';
@@ -394,15 +394,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({ onComplete, onNo
       };
       const { fileName, content } = await exportEncryptedBackupBundle(backupPassphrase, updatedVault);
       const blob = new Blob([content], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = fileName;
-      a.click();
-      URL.revokeObjectURL(url);
+      const saved = await saveBlobToDevice(blob, fileName);
 
       await saveEncryptedVault(pendingResult.pin, pendingResult.rawDek, updatedVault);
-      onNotify('Backup saved.');
+      onNotify(saved ? 'Backup saved to Downloads.' : 'Could not export backup file.');
       onComplete({ ...pendingResult, vaultData: updatedVault });
     } finally {
       setBusy(false);

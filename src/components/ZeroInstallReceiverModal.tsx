@@ -11,13 +11,25 @@ import {
 } from 'lucide-react';
 import type { HybridFileManifest } from '../types/shush';
 import { base64ToBytes } from '../crypto/vault';
-import { formatBytes, saveBlobToDevice } from '../storage/mediaStore';
+import { useBackHandler } from '../utils/backNavigation';
 import {
+  assembleBinaryP2PChunksToBlob,
+  clearBinaryP2PChunks,
+  formatBytes,
+  getBinaryP2PChunk,
+  inferMimeTypeFromName,
+  putBinaryP2PChunk,
+  saveBlobToDevice,
+} from '../storage/mediaStore';
+import {
+  computeBlobMerkleTree,
+  decryptBinaryParityPacket,
   decryptManifestFromShareLink,
   fetchEncryptedHybridManifest,
   fetchHybridEncryptedChunk,
   fetchHybridParityPacket,
   getParityGroupIndexForChunk,
+  HYBRID_P2P_CHUNK_BYTES,
   sha256BytesHex,
 } from '../transport/hybridFilePipeline';
 import { BINARY_PARITY_GROUP_SIZE, recoverBinaryParityChunk } from '../transport/swarmParity';
@@ -47,6 +59,8 @@ export const ZeroInstallReceiverModal: React.FC<ZeroInstallReceiverModalProps> =
   const [progress, setProgress] = useState(0);
   const [activeTierLabel, setActiveTierLabel] = useState('');
   const [completed, setCompleted] = useState(false);
+
+  useBackHandler(true, 108, onClose);
 
   useEffect(() => {
     let active = true;
@@ -86,12 +100,22 @@ export const ZeroInstallReceiverModal: React.FC<ZeroInstallReceiverModalProps> =
     };
   }, [transferId, secretKeyB64Url]);
 
+  const mountedRef = React.useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const handleDownloadAndDecrypt = async () => {
     if (!manifest || downloading) return;
     setDownloading(true);
     setError('');
     setProgress(0);
+    const chunkNs = `zshare_${manifest.transferId.slice(0, 36)}`;
     try {
+      await clearBinaryP2PChunks(chunkNs);
       const rawKey = base64ToBytes(manifest.fileKeyB64);
       if (rawKey.byteLength < 40) throw new Error('Invalid file key bundle.');
       const key = await crypto.subtle.importKey(
@@ -107,17 +131,18 @@ export const ZeroInstallReceiverModal: React.FC<ZeroInstallReceiverModalProps> =
         .filter((e) => e.tier === 'blind-relay' || e.tier === 'byos-cloud' || e.tier === 'temp-vault')
         .sort((a, b) => a.priority - b.priority);
 
-      const decryptedChunks: Array<Uint8Array | null> = new Array(manifest.totalChunks).fill(null);
-      let completedCount = 0;
+      const receivedSet = new Set<number>();
       const CONCURRENCY = 4;
 
       for (let start = 0; start < manifest.totalChunks; start += CONCURRENCY) {
+        if (!mountedRef.current) throw new Error('Download canceled.');
         const batch = Array.from(
           { length: Math.min(CONCURRENCY, manifest.totalChunks - start) },
           (_, off) => start + off
         );
         await Promise.all(
           batch.map(async (chunkIndex) => {
+            if (!mountedRef.current) return;
             for (const ep of endpoints) {
               const res = await fetchHybridEncryptedChunk({
                 transferId: manifest.transferId,
@@ -140,10 +165,12 @@ export const ZeroInstallReceiverModal: React.FC<ZeroInstallReceiverModalProps> =
                   const hash = await sha256BytesHex(plainBytes);
                   if (hash !== manifest.chunkHashes[chunkIndex]) continue;
                 }
-                decryptedChunks[chunkIndex] = plainBytes;
-                completedCount++;
-                setActiveTierLabel(ep.label);
-                setProgress(completedCount / manifest.totalChunks);
+                await putBinaryP2PChunk(chunkNs, chunkIndex, plainBytes);
+                receivedSet.add(chunkIndex);
+                if (mountedRef.current) {
+                  setActiveTierLabel(ep.label);
+                  setProgress((receivedSet.size / Math.max(1, manifest.totalChunks)) * 0.9);
+                }
                 break;
               } catch {
                 // Try next source endpoint
@@ -154,60 +181,113 @@ export const ZeroInstallReceiverModal: React.FC<ZeroInstallReceiverModalProps> =
       }
 
       // Parity erasure recovery pass if any single chunk in an 8-chunk group failed
-      if (manifest.parityEnabled && completedCount < manifest.totalChunks) {
+      if (manifest.parityEnabled && receivedSet.size < manifest.totalChunks) {
         for (let gStart = 0; gStart < manifest.totalChunks; gStart += BINARY_PARITY_GROUP_SIZE) {
+          if (!mountedRef.current) throw new Error('Download canceled.');
           const gEnd = Math.min(manifest.totalChunks, gStart + BINARY_PARITY_GROUP_SIZE);
-          const groupSlice = decryptedChunks.slice(gStart, gEnd);
-          const missingIdx = groupSlice.findIndex((c) => c === null);
-          if (missingIdx >= 0 && groupSlice.filter((c) => c === null).length === 1) {
-            const parityPacket = await fetchHybridParityPacket(
-              manifest.transferId,
-              getParityGroupIndexForChunk(gStart)
-            );
-            if (parityPacket) {
-              const recovered = recoverBinaryParityChunk(groupSlice, parityPacket);
-              if (recovered) {
-                decryptedChunks[gStart + missingIdx] = recovered;
-                completedCount++;
-                setProgress(completedCount / manifest.totalChunks);
+          const missingInGroup: number[] = [];
+          for (let idx = gStart; idx < gEnd; idx++) {
+            if (!receivedSet.has(idx)) missingInGroup.push(idx);
+          }
+          if (missingInGroup.length === 1) {
+            const absIdx = missingInGroup[0];
+            const groupIndex = getParityGroupIndexForChunk(gStart);
+            const parityRaw = await fetchHybridParityPacket(manifest.transferId, groupIndex);
+            if (parityRaw) {
+              const parityPacket =
+                (await decryptBinaryParityPacket(manifest.fileKeyB64, groupIndex, parityRaw)) ||
+                (manifest.chunkHashes?.[absIdx] ? parityRaw : null);
+              if (parityPacket) {
+                const groupSlice: Array<Uint8Array | null> = [];
+                for (let idx = gStart; idx < gEnd; idx++) {
+                  groupSlice.push(receivedSet.has(idx) ? await getBinaryP2PChunk(chunkNs, idx) : null);
+                }
+                const recovered = recoverBinaryParityChunk(groupSlice, parityPacket);
+                if (recovered) {
+                  let hashOk = true;
+                  if (manifest.chunkHashes?.[absIdx]) {
+                    const h = await sha256BytesHex(recovered);
+                    hashOk = h === manifest.chunkHashes[absIdx];
+                  }
+                  if (hashOk) {
+                    await putBinaryP2PChunk(chunkNs, absIdx, recovered);
+                    receivedSet.add(absIdx);
+                    if (mountedRef.current) {
+                      setProgress((receivedSet.size / Math.max(1, manifest.totalChunks)) * 0.9);
+                    }
+                  }
+                }
               }
             }
           }
         }
       }
 
-      if (decryptedChunks.some((c) => c === null)) {
+      if (receivedSet.size < manifest.totalChunks) {
         throw new Error('Some encrypted chunks are still uploading or unavailable.');
       }
 
-      const blobParts = decryptedChunks.map(
-        (u) =>
-          u!.buffer.slice(u!.byteOffset, u!.byteOffset + u!.byteLength) as ArrayBuffer
+      const targetMime =
+        manifest.isFolder && manifest.entries.length > 1
+          ? 'application/x-shush-vfs'
+          : inferMimeTypeFromName(manifest.rootName, manifest.entries[0]?.mimeType);
+
+      const assembledBlob = await assembleBinaryP2PChunksToBlob(
+        chunkNs,
+        manifest.totalChunks,
+        targetMime
       );
+      if (!assembledBlob) {
+        throw new Error('Could not assemble decrypted file chunks.');
+      }
+      if (manifest.totalBytes >= 0 && assembledBlob.size !== manifest.totalBytes) {
+        throw new Error('File size integrity check failed — download may be truncated.');
+      }
+
+      if (manifest.merkleRoot) {
+        const verifiedTree = await computeBlobMerkleTree(
+          assembledBlob,
+          manifest.chunkBytes || HYBRID_P2P_CHUNK_BYTES
+        );
+        if (verifiedTree.rootHash !== manifest.merkleRoot) {
+          throw new Error('Cryptographic Merkle root check failed — file may be corrupted.');
+        }
+      }
 
       if (manifest.isFolder && manifest.entries.length > 1) {
-        const composite = new Blob(blobParts, { type: 'application/x-shush-vfs' });
-        for (const entry of manifest.entries) {
-          const entryBlob = composite.slice(
+        let savedCount = 0;
+        for (let i = 0; i < manifest.entries.length; i++) {
+          const entry = manifest.entries[i];
+          const entryMime = inferMimeTypeFromName(entry.name, entry.mimeType);
+          const entryBlob = assembledBlob.slice(
             entry.offset,
             entry.offset + entry.sizeBytes,
-            entry.mimeType || 'application/octet-stream'
+            entryMime
           );
-          await saveBlobToDevice(entryBlob, entry.name);
+          const ok = await saveBlobToDevice(entryBlob, entry.name);
+          if (ok) savedCount++;
+          if (mountedRef.current) {
+            setProgress(0.9 + ((i + 1) / manifest.entries.length) * 0.1);
+          }
+          if (i < manifest.entries.length - 1) {
+            await new Promise((r) => setTimeout(r, 180));
+          }
         }
+        if (savedCount === 0) throw new Error('Folder save was blocked or canceled by browser.');
       } else {
-        const outMime = manifest.entries[0]?.mimeType || 'application/octet-stream';
-        const finalBlob = new Blob(blobParts, { type: outMime });
-        const ok = await saveBlobToDevice(finalBlob, manifest.rootName, (ratio) => {
-          setProgress(Math.max(0.9, ratio));
+        const ok = await saveBlobToDevice(assembledBlob, manifest.rootName, (ratio) => {
+          if (mountedRef.current) setProgress(0.9 + ratio * 0.1);
         });
         if (!ok) throw new Error('Save canceled or blocked by browser.');
       }
-      setCompleted(true);
+      if (mountedRef.current) setCompleted(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Download failed.');
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : 'Download failed.');
+      }
     } finally {
-      setDownloading(false);
+      await clearBinaryP2PChunks(chunkNs);
+      if (mountedRef.current) setDownloading(false);
     }
   };
 
